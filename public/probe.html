@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Butterfly Sync Probe</title>
+<style>
+  :root { --bg:#0f1115; --fg:#e6e6e6; --muted:#9aa0a6; --ok:#3ddc84; --bad:#ff5c5c; --warn:#ffcc4d; --card:#181b22; --line:#262a33; }
+  @media (prefers-color-scheme: light) { :root { --bg:#fafafa; --fg:#111; --muted:#666; --card:#fff; --line:#e3e3e3; } }
+  body { margin:0; padding:16px; font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg); }
+  h1 { font-size:20px; margin:0 0 4px; } h2 { font-size:15px; margin:0 0 10px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; margin:12px 0; }
+  .row { display:flex; justify-content:space-between; gap:12px; padding:5px 0; border-bottom:1px dashed var(--line); font-size:14px; }
+  .row:last-child { border-bottom:0 } .k { color:var(--muted) } .v { text-align:right; word-break:break-word; max-width:60% }
+  .ok { color:var(--ok) } .bad { color:var(--bad) } .warn { color:var(--warn) }
+  button { font:inherit; padding:9px 14px; border-radius:9px; border:1px solid var(--line); background:var(--bg); color:var(--fg); margin:4px 6px 4px 0; }
+  button:active { opacity:.7 } .drop { border:2px dashed var(--line); border-radius:12px; padding:22px; text-align:center; color:var(--muted); margin:8px 0; }
+  .drop.over { border-color:var(--ok); color:var(--ok) } pre { white-space:pre-wrap; font-size:12px; color:var(--muted); max-height:200px; overflow:auto; }
+  .hint { font-size:13px; color:var(--muted); margin:6px 0 }
+</style>
+</head>
+<body>
+<h1>🦋 Sync capability probe</h1>
+<p class="hint">Open this on each device/browser. Run every section, then tap <b>Copy report</b> and send it back.</p>
+
+<div class="card"><h2>Environment</h2><div id="env"></div></div>
+<div class="card"><h2>Storage</h2><div id="storage"></div>
+  <button id="persistBtn">Request persistent storage</button>
+  <button id="opfsBtn">Test OPFS + sync access handle</button>
+  <button id="bigWriteBtn">Write 200 MB to OPFS</button>
+</div>
+<div class="card"><h2>File system APIs</h2><div id="fsapi"></div></div>
+<div class="card"><h2>Other APIs</h2><div id="apis"></div>
+  <button id="shareBtn">Test share 3 files</button>
+</div>
+
+<div class="card"><h2>Folder via picker (&lt;input webkitdirectory&gt;)</h2>
+  <p class="hint">1) Pick a folder. 2) Edit one file inside it with another app, add one new file. 3) Tap "Re-read picked files".</p>
+  <input type="file" id="dirInput" webkitdirectory directory multiple />
+  <div><button id="rereadBtn">Re-read picked files</button></div>
+  <div id="picker"></div>
+</div>
+
+<div class="card"><h2>Folder via drag &amp; drop (directory entries)</h2>
+  <p class="hint">Desktop only. 1) Drop a folder. 2) Edit a file and add a new file inside it. 3) Tap "Re-enumerate".</p>
+  <div class="drop" id="drop">Drop a folder here</div>
+  <div><button id="reenumBtn">Re-enumerate dropped folder</button></div>
+  <div id="dnd"></div>
+</div>
+
+<div class="card"><h2>WebRTC DataChannel (loopback)</h2>
+  <button id="rtcBtn">Run DataChannel test</button>
+  <div id="rtc"></div>
+</div>
+
+<div class="card"><h2>Report</h2>
+  <button id="copyBtn">Copy report</button> <span id="copied" class="hint"></span>
+  <pre id="report"></pre>
+</div>
+
+<script>
+const R = { startedAt: new Date().toISOString() };
+const $ = (id) => document.getElementById(id);
+function row(el, k, v, cls) {
+  const d = document.createElement('div'); d.className = 'row';
+  d.innerHTML = `<span class="k">${k}</span><span class="v ${cls||''}">${v}</span>`;
+  $(el).appendChild(d); return d;
+}
+function set(section, k, v, cls) { (R[section] ||= {})[k] = v; row(section, k, String(v), cls ?? (v === true ? 'ok' : v === false ? 'bad' : '')); render(); }
+function render() { $('report').textContent = JSON.stringify(R, null, 2); }
+const yes = (c) => c ? true : false;
+const fmt = (n) => n == null ? 'n/a' : n > 1e9 ? (n/1e9).toFixed(1)+' GB' : (n/1e6).toFixed(0)+' MB';
+
+// ── Environment ──────────────────────────────────────────────
+set('env', 'userAgent', navigator.userAgent);
+set('env', 'secureContext', window.isSecureContext);
+set('env', 'standalone (installed)', matchMedia('(display-mode: standalone)').matches || navigator.standalone === true);
+set('env', 'touch', navigator.maxTouchPoints > 0);
+set('env', 'cores', navigator.hardwareConcurrency);
+set('env', 'deviceMemory', navigator.deviceMemory ?? 'n/a');
+
+// ── Storage ──────────────────────────────────────────────────
+(async () => {
+  try {
+    const est = await navigator.storage.estimate();
+    set('storage', 'quota', fmt(est.quota)); set('storage', 'usage', fmt(est.usage));
+    R.storage.quotaBytes = est.quota;
+  } catch (e) { set('storage', 'estimate', 'error: ' + e.message, 'bad'); }
+  try { set('storage', 'persisted', await navigator.storage.persisted()); } catch (e) { set('storage', 'persisted', 'n/a'); }
+})();
+$('persistBtn').onclick = async () => {
+  try { const r = await navigator.storage.persist(); set('storage', 'persist() result', r); const est = await navigator.storage.estimate(); set('storage', 'quota after persist', fmt(est.quota)); }
+  catch (e) { set('storage', 'persist()', 'error: ' + e.message, 'bad'); }
+};
+$('opfsBtn').onclick = async () => {
+  try {
+    const root = await navigator.storage.getDirectory();
+    const fh = await root.getFileHandle('probe.bin', { create: true });
+    set('storage', 'OPFS getDirectory', true);
+    set('storage', 'createWritable (main thread)', typeof fh.createWritable === 'function');
+    const workerSrc = `self.onmessage = async () => { try {
+      const root = await navigator.storage.getDirectory();
+      const fh = await root.getFileHandle('probe-worker.bin', { create: true });
+      const h = await fh.createSyncAccessHandle();
+      const buf = new Uint8Array(1024*1024); const t0 = performance.now();
+      for (let i=0;i<64;i++) h.write(buf, { at: i*buf.length });
+      h.flush(); const ms = performance.now()-t0; const size = h.getSize(); h.close();
+      postMessage({ ok: true, mbps: (64/(ms/1000)).toFixed(0), size });
+    } catch (e) { postMessage({ ok: false, err: e.message }); } };`;
+    const w = new Worker(URL.createObjectURL(new Blob([workerSrc], { type: 'text/javascript' })));
+    w.onmessage = (ev) => { const m = ev.data; set('storage', 'syncAccessHandle in worker', m.ok ? `ok, ${m.mbps} MB/s write` : 'error: ' + m.err, m.ok ? 'ok' : 'bad'); };
+    w.postMessage(0);
+  } catch (e) { set('storage', 'OPFS', 'error: ' + e.message, 'bad'); }
+};
+$('bigWriteBtn').onclick = async () => {
+  try {
+    const root = await navigator.storage.getDirectory();
+    const fh = await root.getFileHandle('big.bin', { create: true });
+    const ws = await fh.createWritable(); const chunk = new Uint8Array(4*1024*1024); const t0 = performance.now();
+    for (let i = 0; i < 50; i++) await ws.write(chunk);
+    await ws.close(); const ms = performance.now() - t0;
+    set('storage', 'wrote 200MB via createWritable', `${(200/(ms/1000)).toFixed(0)} MB/s`, 'ok');
+    const est = await navigator.storage.estimate(); set('storage', 'usage after 200MB', fmt(est.usage));
+  } catch (e) { set('storage', 'wrote 200MB', 'error: ' + e.name + ' ' + e.message, 'bad'); }
+};
+
+// ── FS APIs ──────────────────────────────────────────────────
+set('fsapi', 'showDirectoryPicker', 'showDirectoryPicker' in window);
+set('fsapi', 'showSaveFilePicker', 'showSaveFilePicker' in window);
+set('fsapi', 'FileSystemObserver', 'FileSystemObserver' in window);
+set('fsapi', 'FileSystemHandle', 'FileSystemHandle' in window);
+set('fsapi', 'FileSystemWritableFileStream', 'FileSystemWritableFileStream' in window);
+set('fsapi', 'DataTransferItem.getAsFileSystemHandle', yes(DataTransferItem.prototype.getAsFileSystemHandle));
+set('fsapi', 'DataTransferItem.webkitGetAsEntry', yes(DataTransferItem.prototype.webkitGetAsEntry));
+set('fsapi', 'input.webkitdirectory', 'webkitdirectory' in document.createElement('input'));
+set('fsapi', 'launchQueue (file handling)', 'launchQueue' in window);
+
+// ── Other APIs ───────────────────────────────────────────────
+set('apis', 'CompressionStream', 'CompressionStream' in window);
+set('apis', 'Web Locks', yes(navigator.locks));
+set('apis', 'Service Worker', 'serviceWorker' in navigator);
+set('apis', 'Background Sync', 'SyncManager' in window);
+set('apis', 'Periodic BG Sync', 'PeriodicSyncManager' in window);
+set('apis', 'navigator.share', yes(navigator.share));
+set('apis', 'canShare files', (() => { try { return navigator.canShare?.({ files: [new File(['x'], 'x.txt')] }) ?? false; } catch { return false; } })());
+set('apis', 'Badging', yes(navigator.setAppBadge));
+set('apis', 'BarcodeDetector', 'BarcodeDetector' in window);
+set('apis', 'WebTransport', 'WebTransport' in window);
+set('apis', 'Wake Lock', yes(navigator.wakeLock));
+set('apis', 'crypto.subtle', yes(crypto.subtle));
+$('shareBtn').onclick = async () => {
+  const files = [1,2,3].map(i => new File([new Uint8Array(1024*1024)], `probe-${i}.bin`, { type: 'application/octet-stream' }));
+  try { await navigator.share({ files, title: 'probe' }); set('apis', 'share 3 files', 'shared ok', 'ok'); }
+  catch (e) { set('apis', 'share 3 files', e.name + ': ' + e.message, e.name === 'AbortError' ? 'warn' : 'bad'); }
+};
+
+// ── Picker ───────────────────────────────────────────────────
+let picked = [];
+async function fp(file) { try { const b = await file.slice(0, 4096).arrayBuffer(); const h = await crypto.subtle.digest('SHA-256', b); return [...new Uint8Array(h).slice(0,4)].map(x=>x.toString(16).padStart(2,'0')).join(''); } catch (e) { return 'ERR ' + e.name; } }
+$('dirInput').onchange = async (ev) => {
+  const files = [...ev.target.files];
+  picked = await Promise.all(files.slice(0, 50).map(async f => ({ f, path: f.webkitRelativePath, size: f.size, mtime: f.lastModified, fp: await fp(f) })));
+  set('picker', 'files picked', files.length);
+  set('picker', 'sample paths', picked.slice(0,3).map(p=>p.path).join(', '));
+  R.picker.initial = picked.map(({path,size,mtime,fp}) => ({path,size,mtime,fp}));
+};
+$('rereadBtn').onclick = async () => {
+  if (!picked.length) return set('picker', 'reread', 'pick a folder first', 'warn');
+  const out = [];
+  for (const p of picked) {
+    const nowSize = p.f.size, nowM = p.f.lastModified, nowFp = await fp(p.f);
+    out.push({ path: p.path, sizeChanged: nowSize !== p.size, mtimeChanged: nowM !== p.mtime, contentChanged: nowFp !== p.fp, readErr: nowFp.startsWith('ERR') ? nowFp : null });
+  }
+  const changed = out.filter(o => o.sizeChanged || o.mtimeChanged || o.contentChanged || o.readErr);
+  set('picker', 'reread: files reporting change', changed.length);
+  set('picker', 'reread detail', JSON.stringify(changed.slice(0,5)));
+  R.picker.reread = out;
+};
+
+// ── Drag & drop ─────────────────────────────────────────────
+let dirEntries = [], dirHandles = [], firstWalk = null;
+const drop = $('drop');
+drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = async (e) => {
+  e.preventDefault(); drop.classList.remove('over');
+  const items = [...e.dataTransfer.items];
+  dirEntries = items.map(i => i.webkitGetAsEntry?.()).filter(Boolean);
+  try { dirHandles = (await Promise.all(items.map(i => i.getAsFileSystemHandle?.()))).filter(Boolean); } catch { dirHandles = []; }
+  set('dnd', 'entries', dirEntries.map(e => (e.isDirectory ? 'dir:' : 'file:') + e.name).join(', '));
+  set('dnd', 'got FileSystemHandles', dirHandles.length > 0);
+  firstWalk = await walkEntries(dirEntries);
+  set('dnd', 'files in first walk', firstWalk.length);
+  R.dnd.first = firstWalk.slice(0, 50);
+};
+function readAll(reader) { return new Promise((res, rej) => { const acc = []; (function next() { reader.readEntries(es => { if (!es.length) return res(acc); acc.push(...es); next(); }, rej); })(); }); }
+function entryFile(entry) { return new Promise((res, rej) => entry.file(res, rej)); }
+async function walkEntries(entries, prefix = '') {
+  const out = [];
+  for (const en of entries) {
+    if (en.isFile) { try { const f = await entryFile(en); out.push({ path: prefix + en.name, size: f.size, mtime: f.lastModified, fp: await fp(f) }); } catch (e) { out.push({ path: prefix + en.name, err: e.name }); } }
+    else if (en.isDirectory) { try { out.push(...await walkEntries(await readAll(en.createReader()), prefix + en.name + '/')); } catch (e) { out.push({ path: prefix + en.name + '/', err: e.name }); } }
+  }
+  return out;
+}
+$('reenumBtn').onclick = async () => {
+  if (!dirEntries.length) return set('dnd', 'reenum', 'drop a folder first', 'warn');
+  const t0 = performance.now(); const second = await walkEntries(dirEntries); const ms = Math.round(performance.now() - t0);
+  const firstMap = new Map(firstWalk.map(x => [x.path, x]));
+  const added = second.filter(x => !firstMap.has(x.path)).map(x => x.path);
+  const changed = second.filter(x => firstMap.has(x.path) && (firstMap.get(x.path).mtime !== x.mtime || firstMap.get(x.path).fp !== x.fp)).map(x => x.path);
+  const errs = second.filter(x => x.err).map(x => x.path + ':' + x.err);
+  set('dnd', 'reenum: files', second.length + ` (${ms} ms)`);
+  set('dnd', 'reenum: new files seen', added.length ? added.join(', ') : 'none', added.length ? 'ok' : 'warn');
+  set('dnd', 'reenum: changed files seen', changed.length ? changed.join(', ') : 'none', changed.length ? 'ok' : 'warn');
+  set('dnd', 'reenum: errors', errs.length ? errs.join(', ') : 'none', errs.length ? 'bad' : 'ok');
+  if (dirHandles.length) {
+    try { const h = dirHandles[0]; const perm = await h.queryPermission?.({ mode: 'readwrite' }); set('dnd', 'handle readwrite permission', perm ?? 'n/a'); } catch (e) { set('dnd', 'handle perm', e.name, 'bad'); }
+  }
+};
+
+// ── WebRTC loopback ─────────────────────────────────────────
+$('rtcBtn').onclick = async () => {
+  const sizes = [16, 64, 128, 256, 512, 1024].map(k => k * 1024);
+  const a = new RTCPeerConnection(), b = new RTCPeerConnection();
+  a.onicecandidate = e => e.candidate && b.addIceCandidate(e.candidate);
+  b.onicecandidate = e => e.candidate && a.addIceCandidate(e.candidate);
+  const dc = a.createDataChannel('probe', { ordered: true });
+  dc.binaryType = 'arraybuffer';
+  const received = new Set(); let gotCount = 0;
+  const openP = new Promise(res => dc.onopen = res);
+  b.ondatachannel = ev => { ev.channel.binaryType = 'arraybuffer'; ev.channel.onmessage = m => { received.add(m.data.byteLength); gotCount++; }; };
+  await a.setLocalDescription(await a.createOffer()); await b.setRemoteDescription(a.localDescription);
+  await b.setLocalDescription(await b.createAnswer()); await a.setRemoteDescription(b.localDescription);
+  await openP;
+  set('rtc', 'sctp.maxMessageSize', a.sctp?.maxMessageSize ?? 'n/a');
+  for (const s of sizes) { try { dc.send(new ArrayBuffer(s)); } catch (e) { set('rtc', 'send ' + (s/1024) + 'KB', 'threw ' + e.name, 'bad'); } }
+  await new Promise(r => setTimeout(r, 1500));
+  for (const s of sizes) if (!R.rtc?.['send ' + (s/1024) + 'KB']) set('rtc', 'send ' + (s/1024) + 'KB', received.has(s) ? 'received' : 'NOT received', received.has(s) ? 'ok' : 'bad');
+  // throughput: 64KB messages, 64MB total, with backpressure
+  const total = 64 * 1024 * 1024, msg = new ArrayBuffer(64 * 1024); let sent = 0; const t0 = performance.now();
+  dc.bufferedAmountLowThreshold = 1024 * 1024;
+  await new Promise(res => { const pump = () => { while (sent < total && dc.bufferedAmount < 4 * 1024 * 1024) { dc.send(msg); sent += msg.byteLength; } if (sent >= total) res(); else dc.onbufferedamountlow = pump; }; pump(); });
+  await new Promise(r => setTimeout(r, 500));
+  const ms = performance.now() - t0; set('rtc', 'loopback throughput 64KB msgs', (64 / (ms / 1000)).toFixed(0) + ' MB/s', 'ok');
+  set('rtc', 'messages received total', gotCount);
+  a.close(); b.close();
+};
+
+// ── Report ───────────────────────────────────────────────────
+$('copyBtn').onclick = async () => { try { await navigator.clipboard.writeText(JSON.stringify(R, null, 2)); $('copied').textContent = 'copied ✓'; } catch { $('copied').textContent = 'select the text below and copy manually'; } };
+render();
+</script>
+</body>
+</html>
