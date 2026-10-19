@@ -40,6 +40,8 @@ interface PeerConnectionState {
   /** Messages buffered before the app-level handler is registered. */
   messageQueue: MessageEvent[];
   hasMessageHandler: boolean;
+  /** True while a local offer is being created/applied (perfect negotiation). */
+  makingOffer: boolean;
   /** ICE stall watchdog (auto-restart once, then mark stalled). */
   watchdog: WatchdogState;
   /** Counts of hidden (mDNS) remote host candidates and synthesized guesses. */
@@ -170,6 +172,19 @@ export function useWebRTC() {
     null,
   );
 
+  /** Drops a peer's state and clears it from the ready and stalled sets. */
+  const forgetPeer = useCallback((peerId: string) => {
+    peerConnectionsRef.current.delete(peerId);
+    const without = (prev: Set<string>) => {
+      if (!prev.has(peerId)) return prev;
+      const next = new Set(prev);
+      next.delete(peerId);
+      return next;
+    };
+    setReadyPeers(without);
+    setStalledPeers(without);
+  }, []);
+
   // ─── createPeerConnectionForPeer ────────────────────────────────────────────
 
   const createPeerConnectionForPeer = useCallback(
@@ -183,6 +198,7 @@ export function useWebRTC() {
         iceCandidateQueue: [],
         messageQueue: [],
         hasMessageHandler: false,
+        makingOffer: false,
         watchdog: createWatchdog(Date.now()),
         counters: createCounters(),
       };
@@ -384,22 +400,12 @@ export function useWebRTC() {
         // Tear down the broken connection before creating a fresh one
         existingState.dataChannel?.close();
         existingState.pc.close();
-        peerConnectionsRef.current.delete(peerId);
-        setReadyPeers((prev) => {
-          const next = new Set(prev);
-          next.delete(peerId);
-          return next;
-        });
-        setStalledPeers((prev) => {
-          if (!prev.has(peerId)) return prev;
-          const next = new Set(prev);
-          next.delete(peerId);
-          return next;
-        });
+        forgetPeer(peerId);
       }
 
       const state = createPeerConnectionForPeer(peerId, true);
 
+      state.makingOffer = true;
       state.pc
         .createOffer()
         .then((offer) => state.pc.setLocalDescription(offer))
@@ -416,10 +422,13 @@ export function useWebRTC() {
         })
         .catch((error) => {
           console.error(`Failed to create/send offer to ${peerId}:`, error);
-          peerConnectionsRef.current.delete(peerId);
+          forgetPeer(peerId);
+        })
+        .finally(() => {
+          state.makingOffer = false;
         });
     },
-    [session, createPeerConnectionForPeer],
+    [session, createPeerConnectionForPeer, forgetPeer],
   );
 
   // ─── restartIceForPeer ──────────────────────────────────────────────────────
@@ -436,6 +445,7 @@ export function useWebRTC() {
       state.pc.restartIce();
       state.isOfferer = true;
 
+      state.makingOffer = true;
       state.pc
         .createOffer()
         .then((offer) => state.pc.setLocalDescription(offer))
@@ -452,6 +462,9 @@ export function useWebRTC() {
         })
         .catch((error) => {
           console.error(`Failed to restart ICE for ${peerId}:`, error);
+        })
+        .finally(() => {
+          state.makingOffer = false;
         });
     },
     [session],
@@ -494,7 +507,7 @@ export function useWebRTC() {
       const offerCollision =
         offer.type === "offer" &&
         state &&
-        (state.pc.signalingState !== "stable" || state.isOfferer);
+        (state.makingOffer || state.pc.signalingState !== "stable");
 
       if (offerCollision) {
         if (!isPolite) {
@@ -502,14 +515,16 @@ export function useWebRTC() {
           return;
         }
         // Polite: roll back our pending offer so we can accept theirs
-        try {
-          await state!.pc.setLocalDescription({ type: "rollback" });
-        } catch {
-          // Some browsers don't support explicit rollback; tear down and redo
-          state!.dataChannel?.close();
-          state!.pc.close();
-          peerConnectionsRef.current.delete(peerId);
-          state = undefined;
+        if (state!.pc.signalingState === "have-local-offer") {
+          try {
+            await state!.pc.setLocalDescription({ type: "rollback" });
+          } catch {
+            // Some browsers don't support explicit rollback; tear down and redo
+            state!.dataChannel?.close();
+            state!.pc.close();
+            forgetPeer(peerId);
+            state = undefined;
+          }
         }
       }
 
@@ -540,10 +555,10 @@ export function useWebRTC() {
         });
       } catch (error) {
         console.error(`Failed to handle offer from ${peerId}:`, error);
-        peerConnectionsRef.current.delete(peerId);
+        forgetPeer(peerId);
       }
     },
-    [session, createPeerConnectionForPeer],
+    [session, createPeerConnectionForPeer, forgetPeer],
   );
 
   // ─── handleAnswer ────────────────────────────────────────────────────────────
@@ -633,12 +648,7 @@ export function useWebRTC() {
             // Broken — tear down and fall through to reconnect
             existingState.dataChannel?.close();
             existingState.pc.close();
-            peerConnectionsRef.current.delete(peer.id);
-            setReadyPeers((prev) => {
-              const next = new Set(prev);
-              next.delete(peer.id);
-              return next;
-            });
+            forgetPeer(peer.id);
             // fall through to the "new peer" logic below
           } else {
             // Mid-negotiation (connecting/checking) — leave it alone
@@ -669,7 +679,7 @@ export function useWebRTC() {
         }
       });
     },
-    [setPeers, initiateConnectionToPeer],
+    [setPeers, initiateConnectionToPeer, forgetPeer],
   );
 
   // ─── Public accessors ────────────────────────────────────────────────────────
