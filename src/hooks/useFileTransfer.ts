@@ -18,7 +18,7 @@ import {
 
 // Simplified message types - no ACKs needed
 interface TransferMessage {
-  type: "metadata" | "chunk" | "transfer-complete";
+  type: "metadata" | "chunk" | "transfer-complete" | "transfer-aborted";
   fileId?: string;
   sequenceNumber?: number;
   isLastChunk?: boolean;
@@ -148,6 +148,11 @@ export function useFileTransfer() {
   });
 
   const setupChannelsRef = useRef<Set<string>>(new Set());
+
+  /** Per-peer data channel "close" listeners installed by setupReceiver. */
+  const closeListenersRef = useRef<
+    Map<string, { channel: RTCDataChannel; listener: () => void }>
+  >(new Map());
 
   // Adaptive flow control thresholds
   const BUFFER_LOW = 64 * 1024; // 64 KB - safe to send aggressively
@@ -283,6 +288,26 @@ export function useFileTransfer() {
     }));
   }, []);
 
+  /**
+   * Abandons an in-progress receive from `peerId` (sender cancelled or the
+   * channel closed): drops partial buffers and clears the receiving UI.
+   */
+  const abortReceive = useCallback((peerId: string, reason: string) => {
+    if (!receiversRef.current.has(peerId)) return;
+    receiversRef.current.delete(peerId);
+    setState((prev) => {
+      if (!prev.isReceiving || prev.receivingFromPeer !== peerId) return prev;
+      return {
+        ...prev,
+        isReceiving: false,
+        receivingFromPeer: null,
+        receiveProgress: null,
+        incomingTransfer: null,
+        receiveError: reason,
+      };
+    });
+  }, []);
+
   const handleMessage = useCallback(
     async (peerId: string, peerName: string, event: MessageEvent) => {
       try {
@@ -365,6 +390,9 @@ export function useFileTransfer() {
               receiver.pendingFileId = message.fileId;
               receiver.pendingSequence = message.sequenceNumber;
             }
+          } else if (message.type === "transfer-aborted") {
+            console.log(`⛔ Transfer aborted by ${peerName}`);
+            abortReceive(peerId, "Sender cancelled the transfer");
           } else if (message.type === "transfer-complete") {
             console.log(`✅ Transfer complete from ${peerName}`);
             const receiver = receiversRef.current.get(peerId);
@@ -572,7 +600,7 @@ export function useFileTransfer() {
         console.error(`Error:`, error);
       }
     },
-    [],
+    [abortReceive],
   );
 
   const setupReceiver = useCallback(
@@ -592,6 +620,13 @@ export function useFileTransfer() {
         handleMessage(peerId, peerName, event);
       };
 
+      const onClose = () => abortReceive(peerId, "Connection lost");
+      dataChannel.addEventListener("close", onClose);
+      closeListenersRef.current.set(peerId, {
+        channel: dataChannel,
+        listener: onClose,
+      });
+
       setupChannelsRef.current.add(peerId);
 
       // Replay queued messages after the current effect batch so BDP session
@@ -605,7 +640,7 @@ export function useFileTransfer() {
         setTimeout(replay, 0);
       }
     },
-    [handleMessage],
+    [handleMessage, abortReceive],
   );
 
   const sendFiles = useCallback(
@@ -816,6 +851,16 @@ export function useFileTransfer() {
           sendingToPeer: null,
         }));
         sendingRef.current.active = false;
+        // Tell the receiver to reset if the channel is still usable
+        if (dataChannel.readyState === "open") {
+          try {
+            dataChannel.send(
+              JSON.stringify({ type: "transfer-aborted", timestamp: Date.now() }),
+            );
+          } catch (abortError) {
+            console.error("Failed to send transfer-aborted:", abortError);
+          }
+        }
         throw error;
       }
     },
@@ -837,6 +882,11 @@ export function useFileTransfer() {
   const cleanupPeer = useCallback((peerId: string) => {
     receiversRef.current.delete(peerId);
     setupChannelsRef.current.delete(peerId);
+    const close = closeListenersRef.current.get(peerId);
+    if (close) {
+      close.channel.removeEventListener("close", close.listener);
+      closeListenersRef.current.delete(peerId);
+    }
     syncHandlersRef.current.delete(peerId);
   }, []);
 

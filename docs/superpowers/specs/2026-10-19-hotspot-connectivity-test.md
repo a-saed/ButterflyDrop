@@ -7,7 +7,7 @@ Devices: an iPhone (iOS 18, Safari) or Android phone acting as hotspot, and a Li
 ## How to read the evidence
 
 - **Details readout:** when the help card appears, click **Details**. It shows the ICE state, the hidden peer addresses, the guesses tried, the number of ICE restarts, and whether a local address was revealed. Copy the readout into the record for any failure.
-- **chrome://webrtc-internals (laptop, Brave):** open a new tab and go to `chrome://webrtc-internals`. Find the peer connection for the session. Note the ICE connection state, the selected candidate pair, and each `setLocalDescription` / `setRemoteDescription` event with its timestamp. Brave may need the File System Access flag only for folder features; it is not needed for this script.
+- **chrome://webrtc-internals (laptop, Brave):** open a new tab and go to `chrome://webrtc-internals`. Find the peer connection for the session. Note the ICE connection state, the selected candidate pair, and each `setLocalDescription` / `setRemoteDescription` event with its timestamp.
 
 ## Scenario 1 — iPhone hotspot, laptop opens session first
 
@@ -81,15 +81,16 @@ Devices: an iPhone (iOS 18, Safari) or Android phone acting as hotspot, and a Li
 
 ## Scenario 6 — Help card copy, Details values, and Try again
 
-**Setup:** Reproduce a `Can't reach` state (for example, Scenario 3 on a hotspot where the peer stays unreachable). The help card must be visible before you start.
+**Setup:** Reproduce a `Can't reach` state (for example, Scenario 3 on a hotspot where the peer stays unreachable). The help card must be visible before you start. If the hotspot scenario connects automatically, force a stall by putting the receiving phone's Safari in the background for 60 s before joining, or by joining from a device on a different network.
 
 **Steps:**
 1. Read the help card copy aloud. Compare it with the copy in design spec §4.3: "Can't reach *<device>* directly.", the explanation about phone hotspots and camera access, and the buttons **Allow camera and retry**, **Try again**, **Details**.
 2. Click **Details** and compare each field with design spec §4.3: ICE state, number of hidden (`.local`) host candidates, guesses tried, and whether local candidates are revealed. Also note the restart count.
 3. Click **Try again**. Confirm a new offer is sent. In webrtc-internals, look for a new `setLocalDescription` with a later timestamp than the first.
-4. Confirm the **Details** values update after the retry (restart count or guesses tried increase).
+4. Confirm the **Details** values update after the retry: `Details` shows `Local address revealed: yes` after **Allow camera and retry**, and `chrome://webrtc-internals` on the laptop lists a local host candidate whose address is an IP, not a `.local` name.
+5. Leave the card alone and watch it for 90 s. Confirm it does not disappear and reappear on its own.
 
-**Pass condition:** Help card copy matches the spec. Every `Details` field is present and its value is consistent with webrtc-internals. **Try again** produces a new `setLocalDescription` in webrtc-internals.
+**Pass condition:** Help card copy matches the spec. Every `Details` field is present and its value is consistent with webrtc-internals. **Try again** produces a new `setLocalDescription` in webrtc-internals. The card stays put for 90 s without flapping.
 
 **Record:** Quote the help card copy as shown. Paste the `Details` readout before and after **Try again**. Note the timestamps of the two `setLocalDescription` events. Pass or fail, with the reason for any mismatch.
 
