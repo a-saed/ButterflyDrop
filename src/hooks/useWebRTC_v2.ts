@@ -434,8 +434,12 @@ export function useWebRTC() {
       state.makingOffer = true;
       state.pc
         .createOffer()
-        .then((offer) => state.pc.setLocalDescription(offer))
-        .then(() => {
+        .then(async (offer) => {
+          // A remote offer was applied while ours was being created (the
+          // polite side of a collision): abandon ours, keep the live state.
+          if (state.pc.signalingState !== "stable") return;
+          await state.pc.setLocalDescription(offer);
+
           const localDescription = state.pc.localDescription;
           if (!localDescription) throw new Error("localDescription is null");
 
@@ -448,7 +452,15 @@ export function useWebRTC() {
         })
         .catch((error) => {
           console.error(`Failed to create/send offer to ${peerId}:`, error);
-          forgetPeer(peerId);
+          // Only drop the state if it is still ours and not mid-answer
+          if (
+            peerConnectionsRef.current.get(peerId) === state &&
+            state.pc.signalingState !== "have-remote-offer"
+          ) {
+            state.dataChannel?.close();
+            state.pc.close();
+            forgetPeer(peerId);
+          }
         })
         .finally(() => {
           state.makingOffer = false;
@@ -478,8 +490,13 @@ export function useWebRTC() {
       state.makingOffer = true;
       state.pc
         .createOffer()
-        .then((offer) => state.pc.setLocalDescription(offer))
-        .then(() => {
+        .then(async (offer) => {
+          // A remote offer won the race while ours was being created: abandon
+          // this restart offer silently, keep the live state.
+          const sig = state.pc.signalingState;
+          if (sig !== "stable" && sig !== "have-local-offer") return;
+          await state.pc.setLocalDescription(offer);
+
           const localDescription = state.pc.localDescription;
           if (!localDescription) throw new Error("localDescription is null");
 
@@ -596,6 +613,7 @@ export function useWebRTC() {
         state = createPeerConnectionForPeer(peerId, false);
       }
 
+      const current = state;
       try {
         await state.pc.setRemoteDescription(new RTCSessionDescription(offer));
         state.watchdog = onRemoteDescription(state.watchdog, Date.now());
@@ -618,7 +636,12 @@ export function useWebRTC() {
         });
       } catch (error) {
         console.error(`Failed to handle offer from ${peerId}:`, error);
-        forgetPeer(peerId);
+        // Close what we forget, and never forget a newer replacement state
+        if (peerConnectionsRef.current.get(peerId) === current) {
+          current.dataChannel?.close();
+          current.pc.close();
+          forgetPeer(peerId);
+        }
       }
     },
     [session, createPeerConnectionForPeer, forgetPeer],
