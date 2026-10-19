@@ -1,3 +1,5 @@
+import type { WatchdogPhase } from "@/lib/webrtc/connectionWatchdog";
+
 export type ConnectionState =
   | "disconnected"
   | "connecting"
@@ -42,4 +44,14 @@ export interface SignalingMessage {
 export interface ConnectionStateChange {
   state: ConnectionState;
   error?: string;
+}
+
+export interface PeerDiagnostics {
+  iceState: RTCIceConnectionState;
+  connectionState: RTCPeerConnectionState;
+  hiddenRemoteHost: number;
+  guessesAdded: number;
+  restarts: number;
+  phase: WatchdogPhase;
+  localRevealed: boolean;
 }
