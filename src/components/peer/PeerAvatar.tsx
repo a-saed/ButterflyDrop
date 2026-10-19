@@ -26,6 +26,7 @@ interface PeerAvatarProps {
   onClick?: () => void;
   hasFiles?: boolean;
   isReady?: boolean;
+  isStalled?: boolean;
 }
 
 const deviceIcons = {
@@ -67,6 +68,7 @@ export function PeerAvatar({
   onClick,
   hasFiles,
   isReady = false,
+  isStalled = false,
 }: PeerAvatarProps) {
   const Icon = deviceIcons[peer.deviceType];
   const [imageError, setImageError] = useState(false);
@@ -113,7 +115,7 @@ export function PeerAvatar({
         onClick={onClick}
         disabled={!peer.isOnline}
         className="relative block focus:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded-full"
-        aria-label={`${peer.name} — ${isReady ? "connected" : "connecting"}`}
+        aria-label={`${peer.name} — ${isReady ? "connected" : isStalled ? "can't reach" : "connecting"}`}
       >
         {/* Single subtle ping ring — sized to the avatar, never touches the label */}
         {isReady && (
@@ -183,9 +185,19 @@ export function PeerAvatar({
             className={cn(
               "absolute -bottom-1 -right-1 h-6 w-6 rounded-full border-2 border-background",
               "flex items-center justify-center shadow-sm transition-colors duration-300",
-              isReady ? "bg-emerald-500" : "bg-yellow-400",
+              isReady
+                ? "bg-emerald-500"
+                : isStalled
+                  ? "bg-orange-500"
+                  : "bg-yellow-400",
             )}
-            title={isReady ? "Connected & ready" : "Establishing connection…"}
+            title={
+              isReady
+                ? "Connected & ready"
+                : isStalled
+                  ? "Can't reach directly — see help below"
+                  : "Establishing connection…"
+            }
           >
             {isReady ? (
               <Check className="h-3 w-3 text-white" />
@@ -229,14 +241,18 @@ export function PeerAvatar({
               ? isSelected
                 ? "text-emerald-500"
                 : "text-emerald-500/80"
-              : "text-yellow-500",
+              : isStalled
+                ? "text-orange-500"
+                : "text-yellow-500",
           )}
         >
           {isReady
             ? showSendHint
               ? "Ready — tap Send below"
               : "Connected"
-            : "Connecting…"}
+            : isStalled
+              ? "Can't reach"
+              : "Connecting…"}
         </span>
       </div>
     </div>

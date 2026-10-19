@@ -1,5 +1,7 @@
 import { createContext, useContext, type ReactNode } from "react";
 import { useWebRTC } from "@/hooks/useWebRTC_v2";
+import type { PeerDiagnostics } from "@/types/webrtc";
+import type { RevealResult } from "@/lib/webrtc/revealLocalAddress";
 
 /**
  * The shape of values exposed by the WebRTC context.
@@ -10,6 +12,10 @@ interface WebRTCContextValue {
   getQueuedMessagesForPeer: (peerId: string) => MessageEvent[];
   isPeerReady: (peerId: string) => boolean;
   readyPeers: string[];
+  stalledPeers: string[];
+  retryPeer: (peerId: string) => void;
+  revealAndRetry: () => Promise<RevealResult>;
+  getPeerDiagnostics: (peerId: string) => PeerDiagnostics | null;
 }
 
 const WebRTCContext = createContext<WebRTCContextValue | undefined>(undefined);

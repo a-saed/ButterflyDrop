@@ -19,6 +19,7 @@ import { ShareLink } from "@/components/connection/ShareLink";
 import { QRScanner } from "@/components/connection/QRScanner";
 import { ThemeToggle } from "@/components/layout/ThemeToggle";
 import { ConnectionStatus } from "@/components/connection/ConnectionStatus";
+import { ConnectionHelpCard } from "@/components/connection/ConnectionHelpCard";
 import { createShareableUrl } from "@/lib/sessionUtils";
 import { Toaster } from "@/components/ui/sonner";
 import { toast } from "sonner";
@@ -71,6 +72,10 @@ function AppContent() {
     getQueuedMessagesForPeer,
     isPeerReady,
     readyPeers,
+    stalledPeers,
+    retryPeer,
+    revealAndRetry,
+    getPeerDiagnostics,
   } = useWebRTCContext();
   const {
     playConnect,
@@ -360,6 +365,16 @@ function AppContent() {
     const peerName = peer?.name ?? "peer";
 
     if (!isPeerReady(selectedPeerId)) {
+      if (stalledPeers.includes(selectedPeerId)) {
+        toast.info(
+          `${peerName} isn't reachable yet — see the help card below`,
+          {
+            icon: "⏳",
+            duration: 3000,
+          },
+        );
+        return;
+      }
       toast.info(`Connecting to ${peerName}…`, { icon: "⏳", duration: 3000 });
       return;
     }
@@ -381,6 +396,7 @@ function AppContent() {
   }, [
     selectedFiles,
     selectedPeerId,
+    stalledPeers,
     peers,
     isPeerReady,
     getDataChannelForPeer,
@@ -553,6 +569,9 @@ function AppContent() {
               <ConnectionStatus
                 peerCount={readyPeers.length}
                 sessionId={session.session?.id ?? null}
+                serverState={
+                  connectionState === "connected" ? "online" : "reconnecting"
+                }
               />
               <Button
                 variant="ghost"
@@ -584,6 +603,7 @@ function AppContent() {
                 onPeerSelect={handlePeerSelect}
                 hasFiles={selectedFiles.length > 0}
                 readyPeers={readyPeers}
+                stalledPeers={stalledPeers}
                 shareableUrl={shareableUrl}
               />
             </div>
@@ -596,6 +616,17 @@ function AppContent() {
               }}
             >
               <div className="max-w-lg mx-auto space-y-2">
+                {stalledPeers.length > 0 && (
+                  <ConnectionHelpCard
+                    peerName={
+                      peers.find((p) => p.id === stalledPeers[0])?.name ??
+                      "this device"
+                    }
+                    diagnostics={getPeerDiagnostics(stalledPeers[0])}
+                    onReveal={revealAndRetry}
+                    onRetry={() => retryPeer(stalledPeers[0])}
+                  />
+                )}
                 {/* Transfer progress */}
                 <SendProgressPanel
                   isSending={isSending}

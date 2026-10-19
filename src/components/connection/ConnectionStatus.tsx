@@ -10,11 +10,13 @@ import {
 interface ConnectionStatusProps {
   peerCount: number;
   sessionId: string | null;
+  serverState: "online" | "reconnecting";
 }
 
 export function ConnectionStatus({
   peerCount,
   sessionId,
+  serverState,
 }: ConnectionStatusProps) {
   const [open, setOpen] = useState(false);
 
@@ -48,7 +50,11 @@ export function ConnectionStatus({
           size="icon"
           className="h-8 w-8 relative touch-manipulation transition-all"
         >
-          <Wifi className="h-4 w-4 text-green-500" />
+          <Wifi
+            className={`h-4 w-4 ${
+              serverState === "online" ? "text-green-500" : "text-yellow-500"
+            }`}
+          />
           {peerCount > 0 && (
             <span className="absolute -top-1 -right-1 h-4 w-4 rounded-full bg-green-500 text-[10px] font-medium text-white flex items-center justify-center">
               {peerCount}
@@ -58,6 +64,11 @@ export function ConnectionStatus({
       </PopoverTrigger>
       <PopoverContent className="w-56">
         <div className="space-y-2">
+          <p className="text-xs font-medium">
+            {serverState === "online"
+              ? "Server: online"
+              : "Server: reconnecting…"}
+          </p>
           <div className="flex items-center gap-2">
             <Users className="h-4 w-4 text-muted-foreground" />
             <p className="text-sm font-medium">

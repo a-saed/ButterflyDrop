@@ -25,6 +25,7 @@ interface PeerNetworkProps {
   onPeerSelect?: (peerId: string) => void;
   hasFiles?: boolean;
   readyPeers?: string[];
+  stalledPeers?: string[];
   shareableUrl?: string;
 }
 
@@ -189,6 +190,7 @@ export function PeerNetwork({
   onPeerSelect,
   hasFiles,
   readyPeers = [],
+  stalledPeers = [],
   shareableUrl,
 }: PeerNetworkProps) {
   const peerPositions = useMemo(() => generatePeerPositions(peers), [peers]);
@@ -211,6 +213,7 @@ export function PeerNetwork({
             onClick={() => onPeerSelect?.(peer.id)}
             hasFiles={hasFiles && selectedPeerId === peer.id}
             isReady={isReady}
+            isStalled={stalledPeers.includes(peer.id)}
           />
         );
       })}
