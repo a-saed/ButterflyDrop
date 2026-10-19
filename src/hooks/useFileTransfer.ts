@@ -880,6 +880,9 @@ export function useFileTransfer() {
   }, []);
 
   const cleanupPeer = useCallback((peerId: string) => {
+    // Reset an in-progress receive (no-op otherwise): the channel's close may
+    // fire after its listener is removed below.
+    abortReceive(peerId, "Connection lost");
     receiversRef.current.delete(peerId);
     setupChannelsRef.current.delete(peerId);
     const close = closeListenersRef.current.get(peerId);
@@ -888,7 +891,7 @@ export function useFileTransfer() {
       closeListenersRef.current.delete(peerId);
     }
     syncHandlersRef.current.delete(peerId);
-  }, []);
+  }, [abortReceive]);
 
   /**
    * Registers a global BDP frame handler.
