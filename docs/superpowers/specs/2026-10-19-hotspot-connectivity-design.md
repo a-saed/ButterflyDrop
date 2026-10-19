@@ -69,9 +69,9 @@ Details:
 Per peer, the app records when the remote description was set. A pure state machine (`src/lib/webrtc/connectionWatchdog.ts`, injected clock) decides:
 - `checking` or `new` for 12 s with no success → one ICE restart (`pc.restartIce()` + renegotiate through the existing offer path). Guess candidates are re-applied for the new generation.
 - Still not connected 12 s after the restart → status `stalled` for that peer. No further automatic restarts; the UI takes over (§4.3). A later candidate or state change that reaches `connected` clears `stalled`.
-- `disconnected` keeps the existing 5 s debounce. `failed` keeps the existing reconnect.
+- `disconnected` keeps the existing 5 s debounce. `failed` keeps the existing reconnect **unless the peer is `stalled`**, in which case nothing automatic happens until the user presses Try again or Allow camera and retry.
 
-The existing 30 s health scan stays and now also treats `stalled` as broken when the user presses "Try again".
+The existing 30 s health scan stays and skips `stalled` peers; Try again and Allow camera and retry rebuild the connection from scratch.
 
 ### 4.3 Reveal-address fallback (camera permission)
 

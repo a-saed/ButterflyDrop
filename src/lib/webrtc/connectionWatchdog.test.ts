@@ -32,5 +32,25 @@ describe("connectionWatchdog", () => {
     expect(s).toEqual({ phase: "idle", since: 13_000, restarts: 0 });
     expect(onRemoteDescription(s, 14_000).phase).toBe("checking");
   });
+  it("checking after a stall (restarts 1) stalls again after 12 s without another restart", () => {
+    let s = onRemoteDescription(createWatchdog(0), 0);
+    s = tick(tick(s, 12_000).state, 24_000).state;            // stalled, restarts 1
+    s = onRemoteDescription(s, 30_000);
+    expect(s).toEqual({ phase: "checking", since: 30_000, restarts: 1 });
+    expect(tick(s, 41_999).action).toBe("none");
+    const r = tick(s, 42_000);
+    expect(r.action).toBe("stall");
+    expect(r.state).toEqual({ phase: "stalled", since: 42_000, restarts: 1 });
+  });
+  it("failed while stalled keeps the stalled state", () => {
+    let s = onRemoteDescription(createWatchdog(0), 0);
+    s = tick(tick(s, 12_000).state, 24_000).state;            // stalled, restarts 1
+    s = onIceState(s, "failed", 30_000);
+    expect(s).toMatchObject({ phase: "stalled", restarts: 1 });
+  });
+  it("failed while checking still resets to idle", () => {
+    const s = onIceState(onRemoteDescription(createWatchdog(0), 0), "failed", 5_000);
+    expect(s).toEqual({ phase: "idle", since: 5_000, restarts: 0 });
+  });
   it("exports the budget", () => { expect(STALL_BUDGET_MS).toBe(12_000); });
 });

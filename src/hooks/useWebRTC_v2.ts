@@ -260,7 +260,8 @@ export function useWebRTC() {
             return next;
           });
 
-          if (connState === "failed") {
+          // A stalled peer waits for Try again / Allow camera and retry
+          if (connState === "failed" && state.watchdog.phase !== "stalled") {
             // Schedule a reconnect attempt after a short back-off
             setTimeout(() => {
               const current = peerConnectionsRef.current.get(peerId);
@@ -327,13 +328,16 @@ export function useWebRTC() {
             return next;
           });
 
-          // Attempt ICE restart before a full teardown
-          setTimeout(() => {
-            const current = peerConnectionsRef.current.get(peerId);
-            if (current?.pc.iceConnectionState === "failed") {
-              reconnectPeerRef.current?.(peerId);
-            }
-          }, 2_000);
+          // Attempt ICE restart before a full teardown, unless the peer is
+          // stalled (it waits for Try again / Allow camera and retry)
+          if (state.watchdog.phase !== "stalled") {
+            setTimeout(() => {
+              const current = peerConnectionsRef.current.get(peerId);
+              if (current?.pc.iceConnectionState === "failed") {
+                reconnectPeerRef.current?.(peerId);
+              }
+            }, 2_000);
+          }
         } else if (iceState === "closed") {
           const timer = iceDisconnectTimersRef.current.get(peerId);
           if (timer !== undefined) {
@@ -914,6 +918,7 @@ export function useWebRTC() {
       // Every 1 s: auto-restart ICE once for peers stuck in checking, then
       // mark them stalled so the UI can offer a retry.
       watchdogIntervalRef.current = setInterval(() => {
+        if (!signalingRef.current?.isConnected()) return;
         const now = Date.now();
         peerConnectionsRef.current.forEach((state, peerId) => {
           // One peer's failure must not skip the others

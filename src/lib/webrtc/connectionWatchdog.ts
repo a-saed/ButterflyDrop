@@ -34,6 +34,9 @@ export function onIceState(s: WatchdogState, ice: RTCIceConnectionState, now: nu
     return { ...s, phase: "connected", since: now };
   }
   if (ice === "failed" || ice === "closed") {
+    // Chrome reports failed ~30 s into a generation, after we already stalled;
+    // keep the stall so the help card does not flap.
+    if (s.phase === "stalled") return s;
     return { phase: "idle", since: now, restarts: 0 };
   }
   return s;
