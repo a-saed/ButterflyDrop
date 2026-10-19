@@ -10,6 +10,11 @@ import {
   getChunkSize,
   createFileMetadata,
 } from "@/lib/fileUtils";
+import {
+  waitForBufferDrain,
+  ChannelClosedError,
+  DrainStalledError,
+} from "@/lib/webrtc/waitForBufferDrain";
 
 // Simplified message types - no ACKs needed
 interface TransferMessage {
@@ -204,39 +209,6 @@ export function useFileTransfer() {
       );
     },
     [getFlowControlState, BUFFER_HIGH],
-  );
-
-  /**
-   * Wait for buffer to drain to acceptable level
-   */
-  const waitForBuffer = useCallback(
-    async (dataChannel: RTCDataChannel) => {
-      // If buffer is already low, no need to wait
-      if (dataChannel.bufferedAmount < BUFFER_LOW) {
-        return;
-      }
-
-      return new Promise<void>((resolve) => {
-        dataChannel.bufferedAmountLowThreshold = BUFFER_LOW;
-
-        const checkBuffer = () => {
-          if (dataChannel.bufferedAmount < BUFFER_LOW) {
-            resolve();
-          } else {
-            setTimeout(checkBuffer, 10);
-          }
-        };
-
-        const handler = () => {
-          dataChannel.removeEventListener("bufferedamountlow", handler);
-          resolve();
-        };
-
-        dataChannel.addEventListener("bufferedamountlow", handler);
-        checkBuffer();
-      });
-    },
-    [BUFFER_LOW],
   );
 
   const formatBytes = useCallback((bytes: number): string => {
@@ -689,6 +661,20 @@ export function useFileTransfer() {
         );
 
         console.log(`📋 Sent metadata`);
+        if (fileMetadata.length > 0) {
+          setState((prev) => ({
+            ...prev,
+            sendProgress: {
+              fileId: fileMetadata[0].id,
+              fileName: fileMetadata[0].name,
+              bytesTransferred: 0,
+              totalBytes,
+              percentage: 0,
+              speed: 0,
+              eta: 0,
+            },
+          }));
+        }
         await new Promise((resolve) => setTimeout(resolve, 50));
 
         // Get optimal chunk size based on total file size
@@ -760,7 +746,7 @@ export function useFileTransfer() {
             chunkIndex = windowEnd;
 
             // Wait for buffer to drain before next window
-            await waitForBuffer(dataChannel);
+            await waitForBufferDrain(dataChannel, BUFFER_LOW);
 
             // Update progress (throttled)
             const now = Date.now();
@@ -794,7 +780,7 @@ export function useFileTransfer() {
         }
 
         // Send completion
-        await waitForBuffer(dataChannel);
+        await waitForBufferDrain(dataChannel, BUFFER_LOW);
         dataChannel.send(
           JSON.stringify({
             type: "transfer-complete",
@@ -819,14 +805,21 @@ export function useFileTransfer() {
         setState((prev) => ({
           ...prev,
           isSending: false,
-          sendError: error instanceof Error ? error.message : "Unknown error",
+          sendError:
+            error instanceof ChannelClosedError
+              ? "Connection lost"
+              : error instanceof DrainStalledError
+                ? "Transfer stalled — check the connection and try again"
+                : error instanceof Error
+                  ? error.message
+                  : "Unknown error",
           sendingToPeer: null,
         }));
         sendingRef.current.active = false;
         throw error;
       }
     },
-    [waitForBuffer, getFlowControlState, adaptWindowSize],
+    [BUFFER_LOW, getFlowControlState, adaptWindowSize],
   );
 
   const resetSendState = useCallback(() => {
