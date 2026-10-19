@@ -5,6 +5,9 @@ import { Button } from "@/components/ui/button";
 import type { PeerDiagnostics } from "@/types/webrtc";
 import type { RevealResult } from "@/lib/webrtc/revealLocalAddress";
 
+const UNAVAILABLE_MESSAGE =
+  "No camera or microphone available here. Try on the other device.";
+
 interface ConnectionHelpCardProps {
   peerName: string;
   diagnostics: PeerDiagnostics | null;
@@ -30,9 +33,12 @@ export function ConnectionHelpCard({
         setMessage(
           result.reason === "denied"
             ? "Camera not allowed. Try on the other device, or join a Wi‑Fi router instead."
-            : "No camera or microphone available here. Try on the other device.",
+            : UNAVAILABLE_MESSAGE,
         );
       }
+    } catch (error) {
+      console.error("Address reveal failed:", error);
+      setMessage(UNAVAILABLE_MESSAGE);
     } finally {
       setPending(false);
     }

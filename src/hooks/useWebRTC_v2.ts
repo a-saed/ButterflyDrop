@@ -18,7 +18,6 @@ import {
 import {
   createWatchdog,
   onIceState,
-  onManualRetry,
   onRemoteDescription,
   tick,
   type WatchdogState,
@@ -27,6 +26,7 @@ import {
   revealLocalAddress,
   type RevealResult,
 } from "@/lib/webrtc/revealLocalAddress";
+import { parseCandidate } from "@/lib/webrtc/hotspotCandidates";
 import { SIGNALING_URL } from "@/lib/signalingConfig";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -46,6 +46,8 @@ interface PeerConnectionState {
   watchdog: WatchdogState;
   /** Counts of hidden (mDNS) remote host candidates and synthesized guesses. */
   counters: CandidateCounters;
+  /** True once this PeerConnection gathered a host candidate with a real IP. */
+  localRevealed: boolean;
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -59,6 +61,12 @@ function isConnectionHealthy(state: PeerConnectionState): boolean {
       pc.iceConnectionState === "completed") &&
     state.dataChannel?.readyState === "open"
   );
+}
+
+/** Returns the `a=fingerprint:` value of an SDP, or null when absent. */
+function sdpFingerprint(sdp: string | undefined): string | null {
+  const m = /^a=fingerprint:(.+)$/m.exec(sdp ?? "");
+  return m ? m[1].trim() : null;
 }
 
 /**
@@ -113,6 +121,8 @@ export function useWebRTC() {
   const [readyPeers, setReadyPeers] = useState<Set<string>>(new Set());
   /** Peers whose ICE checking stalled even after the automatic restart. */
   const [stalledPeers, setStalledPeers] = useState<Set<string>>(new Set());
+  /** Mirror of `stalledPeers` so async callbacks read the current set. */
+  const stalledPeersRef = useRef<Set<string>>(new Set());
   /** True once the user granted the camera-permission address reveal. */
   const localRevealedRef = useRef(false);
 
@@ -201,10 +211,22 @@ export function useWebRTC() {
         makingOffer: false,
         watchdog: createWatchdog(Date.now()),
         counters: createCounters(),
+        localRevealed: false,
       };
 
       // ── ICE candidate forwarding ─────────────────────────────────────────
       pc.onicecandidate = (event) => {
+        if (event.candidate) {
+          // A host candidate with an IP literal (not an mDNS .local name)
+          // means the browser is exposing this device's real local address.
+          const parsed = parseCandidate(event.candidate.candidate);
+          if (
+            parsed?.type === "host" &&
+            !parsed.address.endsWith(".local")
+          ) {
+            state.localRevealed = true;
+          }
+        }
         if (event.candidate && signalingRef.current && session) {
           signalingRef.current.send({
             type: "ice-candidate",
@@ -442,7 +464,11 @@ export function useWebRTC() {
       const state = peerConnectionsRef.current.get(peerId);
       if (!state || !session || !signalingRef.current) return;
 
-      state.pc.restartIce();
+      try {
+        state.pc.restartIce();
+      } catch (error) {
+        console.error(`restartIce() failed for ${peerId}:`, error);
+      }
       state.isOfferer = true;
 
       state.makingOffer = true;
@@ -468,6 +494,25 @@ export function useWebRTC() {
         });
     },
     [session],
+  );
+
+  // ─── rebuildPeer ────────────────────────────────────────────────────────────
+
+  /**
+   * Tears down the peer's PeerConnection and builds a brand-new one. Needed for
+   * manual retries: Chromium decides mDNS address hiding when a PeerConnection
+   * is created, so an ICE restart after the camera grant still yields `.local`.
+   */
+  const rebuildPeer = useCallback(
+    (peerId: string) => {
+      const state = peerConnectionsRef.current.get(peerId);
+      if (!state) return;
+      state.dataChannel?.close();
+      state.pc.close();
+      forgetPeer(peerId);
+      initiateConnectionToPeer(peerId);
+    },
+    [forgetPeer, initiateConnectionToPeer],
   );
 
   // ─── handleOffer — perfect negotiation ──────────────────────────────────────
@@ -525,6 +570,20 @@ export function useWebRTC() {
             forgetPeer(peerId);
             state = undefined;
           }
+        }
+      }
+
+      // The far side rebuilt its PeerConnection (camera reveal or Try again):
+      // a new DTLS fingerprint means our old connection can never match it,
+      // so replace it with a fresh answerer.
+      if (state) {
+        const previous = sdpFingerprint(state.pc.remoteDescription?.sdp);
+        const incoming = sdpFingerprint(offer.sdp);
+        if (previous !== null && previous !== incoming) {
+          state.dataChannel?.close();
+          state.pc.close();
+          forgetPeer(peerId);
+          state = createPeerConnectionForPeer(peerId, false);
         }
       }
 
@@ -857,12 +916,17 @@ export function useWebRTC() {
       watchdogIntervalRef.current = setInterval(() => {
         const now = Date.now();
         peerConnectionsRef.current.forEach((state, peerId) => {
-          const result = tick(state.watchdog, now);
-          state.watchdog = result.state;
-          if (result.action === "restart") {
-            restartIceRef.current?.(peerId);
-          } else if (result.action === "stall") {
-            setStalledPeers((prev) => new Set(prev).add(peerId));
+          // One peer's failure must not skip the others
+          try {
+            const result = tick(state.watchdog, now);
+            state.watchdog = result.state;
+            if (result.action === "restart") {
+              restartIceRef.current?.(peerId);
+            } else if (result.action === "stall") {
+              setStalledPeers((prev) => new Set(prev).add(peerId));
+            }
+          } catch (error) {
+            console.error(`Watchdog tick failed for ${peerId}:`, error);
           }
         });
       }, 1_000);
@@ -945,6 +1009,10 @@ export function useWebRTC() {
     restartIceRef.current = restartIceForPeer;
   }, [restartIceForPeer]);
 
+  useEffect(() => {
+    stalledPeersRef.current = stalledPeers;
+  }, [stalledPeers]);
+
   // ── Visibility / focus recovery ─────────────────────────────────────────────
   // When the user returns to the tab (mobile lock/unlock, alt-tab, etc.),
   // check whether the signaling and peer connections are still alive and
@@ -1012,22 +1080,14 @@ export function useWebRTC() {
 
   // ─── Manual retry / reveal / diagnostics ────────────────────────────────────
 
-  /** Manual retry: restart ICE for a stalled or checking peer (no-op if connected). */
+  /** Manual retry: rebuild the connection for a stalled or checking peer (no-op if connected). */
   const retryPeer = useCallback(
     (peerId: string) => {
       const state = peerConnectionsRef.current.get(peerId);
       if (!state || state.watchdog.phase === "connected") return;
-
-      state.watchdog = onManualRetry(state.watchdog, Date.now());
-      setStalledPeers((prev) => {
-        if (!prev.has(peerId)) return prev;
-        const next = new Set(prev);
-        next.delete(peerId);
-        return next;
-      });
-      restartIceForPeer(peerId);
+      rebuildPeer(peerId);
     },
-    [restartIceForPeer],
+    [rebuildPeer],
   );
 
   /**
@@ -1040,10 +1100,11 @@ export function useWebRTC() {
     );
     if (result.granted) {
       localRevealedRef.current = true;
-      stalledPeers.forEach((peerId) => retryPeer(peerId));
+      // A fresh PeerConnection is required for the reveal to take effect
+      stalledPeersRef.current.forEach((peerId) => rebuildPeer(peerId));
     }
     return result;
-  }, [stalledPeers, retryPeer]);
+  }, [rebuildPeer]);
 
   const getPeerDiagnostics = useCallback(
     (peerId: string): PeerDiagnostics | null => {
@@ -1056,7 +1117,7 @@ export function useWebRTC() {
         guessesAdded: state.counters.guessesAdded,
         restarts: state.watchdog.restarts,
         phase: state.watchdog.phase,
-        localRevealed: localRevealedRef.current,
+        localRevealed: state.localRevealed,
       };
     },
     [],
