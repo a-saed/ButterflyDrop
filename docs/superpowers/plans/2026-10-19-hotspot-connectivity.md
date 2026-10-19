@@ -15,7 +15,7 @@
 - Work on a branch `feat/hotspot-connectivity` off `main`; never commit to `main` directly.
 - No new runtime dependencies. Dev dependencies: `vitest` only (no jsdom, no testing-library). All tests run with `environment: "node"`.
 - No TURN, no signaling-server changes.
-- Guess list (exact, in order): `172.20.10.1`, `172.20.10.2` … `172.20.10.14`, `192.168.43.1`, `192.168.137.1`, `10.42.0.1`, `192.168.2.1` (19 addresses).
+- Guess list (exact, in order): `172.20.10.1`, `172.20.10.2` … `172.20.10.14`, `192.168.43.1`, `192.168.137.1`, `10.42.0.1`, `192.168.2.1` (18 addresses).
 - Stall budget 12 000 ms; exactly one automatic ICE restart; then `stalled`.
 - Send drain stall budget 10 000 ms.
 - Camera permission is requested only from the help card, never automatically.
@@ -46,7 +46,7 @@
 **Interfaces:**
 - Produces:
   ```ts
-  export const HOTSPOT_GUESSES: readonly string[];            // the 19 addresses, in spec order
+  export const HOTSPOT_GUESSES: readonly string[];            // the 18 addresses, in spec order
   export interface ParsedCandidate { foundation: string; component: number; protocol: string; priority: number; address: string; port: number; type: string; rest: string }
   export function parseCandidate(candidate: string): ParsedCandidate | null;   // null on malformed
   export function isMdnsHostCandidate(init: RTCIceCandidateInit): boolean;     // typ host, udp, address ends with ".local"
@@ -87,11 +87,11 @@ const srflx= { candidate: "candidate:3 1 udp 1677729535 203.0.113.5 61234 typ sr
 const v6   = { candidate: "candidate:4 1 udp 2113937151 fe80::1 61234 typ host", sdpMid: "0", sdpMLineIndex: 0 };
 
 describe("HOTSPOT_GUESSES", () => {
-  it("has the 19 spec addresses in order", () => {
+  it("has the 18 spec addresses in order", () => {
     expect(HOTSPOT_GUESSES[0]).toBe("172.20.10.1");
     expect(HOTSPOT_GUESSES.slice(1, 14)).toEqual(Array.from({ length: 13 }, (_, i) => `172.20.10.${i + 2}`));
     expect(HOTSPOT_GUESSES.slice(14)).toEqual(["192.168.43.1", "192.168.137.1", "10.42.0.1", "192.168.2.1"]);
-    expect(HOTSPOT_GUESSES).toHaveLength(19);
+    expect(HOTSPOT_GUESSES).toHaveLength(18);
   });
 });
 
@@ -119,7 +119,7 @@ describe("isMdnsHostCandidate", () => {
 describe("guessCandidates", () => {
   it("produces one candidate per guess with address swapped and the rest preserved", () => {
     const out = guessCandidates(mdns);
-    expect(out).toHaveLength(19);
+    expect(out).toHaveLength(18);
     expect(parseCandidate(out[0].candidate!)).toMatchObject({ address: "172.20.10.1", port: 61234, protocol: "udp", type: "host", rest: "generation 0 ufrag Xk9Q network-cost 999" });
     expect(out[0].sdpMid).toBe("0"); expect(out[0].sdpMLineIndex).toBe(0);
   });
@@ -139,7 +139,7 @@ describe("expandCandidate", () => {
   it("returns the original first, then the guesses", () => {
     const out = expandCandidate(mdns);
     expect(out[0]).toBe(mdns);
-    expect(out).toHaveLength(20);
+    expect(out).toHaveLength(19);
     expect(expandCandidate(ip)).toEqual([ip]);
   });
 });
@@ -454,13 +454,13 @@ const mdns = { candidate: "candidate:1 1 udp 2113937151 abcd.local 61234 typ hos
 const ip = { candidate: "candidate:1 1 udp 2113937151 192.168.1.20 61234 typ host", sdpMid: "0", sdpMLineIndex: 0 };
 
 describe("addCandidateWithGuesses", () => {
-  it("adds the original then 19 guesses for an mDNS host candidate and counts them", async () => {
+  it("adds the original then 18 guesses for an mDNS host candidate and counts them", async () => {
     const pc = { addIceCandidate: vi.fn().mockResolvedValue(undefined) }; const c = createCounters();
     await addCandidateWithGuesses(pc, mdns, c);
-    expect(pc.addIceCandidate).toHaveBeenCalledTimes(20);
+    expect(pc.addIceCandidate).toHaveBeenCalledTimes(19);
     expect(pc.addIceCandidate.mock.calls[0][0]).toBe(mdns);
     expect(pc.addIceCandidate.mock.calls[1][0].candidate).toContain(" 172.20.10.1 61234 ");
-    expect(c).toEqual({ hiddenRemoteHost: 1, guessesAdded: 19 });
+    expect(c).toEqual({ hiddenRemoteHost: 1, guessesAdded: 18 });
   });
   it("adds only the original for an IP candidate", async () => {
     const pc = { addIceCandidate: vi.fn().mockResolvedValue(undefined) }; const c = createCounters();
@@ -470,7 +470,7 @@ describe("addCandidateWithGuesses", () => {
   it("keeps going when one add rejects", async () => {
     const pc = { addIceCandidate: vi.fn().mockRejectedValueOnce(new Error("bad")).mockResolvedValue(undefined) };
     await expect(addCandidateWithGuesses(pc, mdns, createCounters())).resolves.toBeUndefined();
-    expect(pc.addIceCandidate).toHaveBeenCalledTimes(20);
+    expect(pc.addIceCandidate).toHaveBeenCalledTimes(19);
   });
 });
 
@@ -481,7 +481,7 @@ describe("addSdpGuesses", () => {
     await addSdpGuesses(pc, sdp, c);
     expect(pc.addIceCandidate).toHaveBeenCalledTimes(19);
     expect(pc.addIceCandidate.mock.calls.every(([x]) => !x.candidate.includes(".local"))).toBe(true);
-    expect(c).toEqual({ hiddenRemoteHost: 1, guessesAdded: 19 });
+    expect(c).toEqual({ hiddenRemoteHost: 1, guessesAdded: 18 });
   });
 });
 ```

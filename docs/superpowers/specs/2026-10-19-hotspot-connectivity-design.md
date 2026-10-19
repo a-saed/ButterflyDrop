@@ -129,7 +129,7 @@ vitest.config.ts, package.json, .github workflow
 ## 7. Decisions made (do not reopen without the owner)
 
 - No TURN. Hotspot support is direct-path only.
-- Guess list is fixed and small (≈19 addresses); Android random subnets rely on the camera fallback.
+- Guess list is fixed and small (≈18 addresses); Android random subnets rely on the camera fallback.
 - Camera permission is offered only after the automatic path has stalled, never pre-emptively.
 - Stall budget: 12 s, one automatic restart, then user-driven.
 - Send stall budget: 10 s of no buffer drain.
