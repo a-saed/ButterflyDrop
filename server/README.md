@@ -1,8 +1,8 @@
-# 🦋 Butterfly Drop - Signaling Server
+# Butterfly Drop - Signaling Server
 
 WebSocket signaling server for WebRTC peer-to-peer file sharing.
 
-## 🚀 Quick Start
+## Quick Start
 
 ```bash
 # Install dependencies
@@ -18,19 +18,40 @@ pnpm build
 pnpm start
 ```
 
-## 📦 Deployment
+## Deployment (Render)
 
-This server is configured for deployment to **Render** via `render.yaml` in the root directory.
+This server is set up for deployment to **Render** as a Web Service (free tier).
 
-For deployment instructions, see the main [README.md](../README.md) or check the Render configuration in `render.yaml`.
+- The repo includes a root [`render.yaml`](../render.yaml) for Render Blueprint deploys.
+- The service runs the Docker image from [`server/Dockerfile`](./Dockerfile) and exposes a health check at `/health`.
 
-## ⚙️ Environment Variables
+### Render setup
+
+1. In Render, create a new **Web Service** from this repo (or use Blueprint with `render.yaml`).
+2. Use the `server` directory / the provided Dockerfile.
+3. Set environment variables:
+   - `NODE_ENV=production`
+   - `PORT=8080` (the server also reads Render-provided `PORT`)
+   - `ALLOWED_ORIGINS=https://<your-vercel-domain>` (comma-separated for multiple origins)
+4. Confirm the health check path is `/health`.
+
+### Frontend configuration
+
+Set the frontend (Vercel) environment variable to your Render service URL:
+
+```env
+VITE_SIGNALING_URL=wss://<your-service>.onrender.com
+```
+
+If `VITE_SIGNALING_URL` is not set in production, the frontend falls back to the current host (`wss://<hostname>`), which only works when the signaling server is reverse-proxied behind the same domain.
+
+## Environment Variables
 
 - `NODE_ENV` - Set to `production` for production
 - `PORT` - Server port (default: 8080)
 - `ALLOWED_ORIGINS` - Comma-separated list of allowed CORS origins
 
-## 🔧 How It Works
+## How It Works
 
 The signaling server facilitates WebRTC connection setup by:
 1. Managing WebSocket connections for peers
@@ -67,4 +88,3 @@ The signaling server facilitates WebRTC connection setup by:
 - Sessions are **ephemeral** (in-memory only)
 - **Automatic cleanup** of stale sessions
 - **Peer-to-peer** file transfer via WebRTC DataChannels
-
