@@ -258,7 +258,10 @@ export function PeerAvatar({
               : "Connecting…"}
         </span>
 
-        {!isReady && onRetry && (
+        {/* Once truly stalled, the ConnectionHelpCard (with diagnostics and
+            the camera-reveal option) takes over — avoid showing two
+            competing retry affordances for the same peer. */}
+        {!isReady && !isStalled && onRetry && (
           <button
             onClick={(e) => {
               e.stopPropagation();
