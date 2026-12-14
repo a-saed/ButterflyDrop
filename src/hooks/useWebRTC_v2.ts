@@ -48,6 +48,8 @@ interface PeerConnectionState {
   counters: CandidateCounters;
   /** True once this PeerConnection gathered a host candidate with a real IP. */
   localRevealed: boolean;
+  /** True when this PeerConnection was built with iceTransportPolicy "relay". */
+  forceRelay: boolean;
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -148,7 +150,11 @@ export function useWebRTC() {
    *   initiateConnectionToPeer → handlePeerListUpdate → initiateConnectionToPeer
    */
   const reconnectPeerRef = useRef<
-    ((peerId: string, options?: { forceRestart?: boolean }) => void) | null
+    | ((
+        peerId: string,
+        options?: { forceRestart?: boolean; forceRelay?: boolean },
+      ) => void)
+    | null
   >(null);
 
   /**
@@ -167,12 +173,6 @@ export function useWebRTC() {
   const iceDisconnectTimersRef = useRef<
     Map<string, ReturnType<typeof setTimeout>>
   >(new Map());
-
-  /**
-   * Ref-stored callback for restarting ICE on an existing connection, so the
-   * watchdog tick interval never sees a stale closure.
-   */
-  const restartIceRef = useRef<((peerId: string) => void) | null>(null);
 
   /** Handle for the 1-second watchdog tick interval. */
   const watchdogIntervalRef = useRef<ReturnType<typeof setInterval> | null>(
@@ -200,8 +200,14 @@ export function useWebRTC() {
   // ─── createPeerConnectionForPeer ────────────────────────────────────────────
 
   const createPeerConnectionForPeer = useCallback(
-    (peerId: string, isOfferer: boolean): PeerConnectionState => {
-      const pc = createPeerConnection();
+    (
+      peerId: string,
+      isOfferer: boolean,
+      forceRelay = false,
+    ): PeerConnectionState => {
+      const pc = createPeerConnection(
+        forceRelay ? { iceTransportPolicy: "relay" } : undefined,
+      );
       const state: PeerConnectionState = {
         pc,
         dataChannel: null,
@@ -214,6 +220,7 @@ export function useWebRTC() {
         watchdog: createWatchdog(Date.now()),
         counters: createCounters(),
         localRevealed: false,
+        forceRelay,
       };
 
       // ── ICE candidate forwarding ─────────────────────────────────────────
@@ -266,13 +273,13 @@ export function useWebRTC() {
           // auto-reconnecting on a connection the watchdog has already given
           // up on just reproduces the infinite "Connecting…" loop.
           if (connState === "failed" && state.watchdog.phase !== "stalled") {
-            // Prefer a lightweight ICE restart over a full teardown — it
-            // reuses the existing RTCPeerConnection/data channel and recovers
-            // noticeably faster.
+            // An in-place restart repeats the same candidate types that just
+            // failed — on hotspot/cellular NAT that fails again for the same
+            // reason. Go straight to a relay-forced rebuild instead.
             setTimeout(() => {
               const current = peerConnectionsRef.current.get(peerId);
               if (current?.pc.connectionState === "failed") {
-                reconnectPeerRef.current?.(peerId, { forceRestart: true });
+                reconnectPeerRef.current?.(peerId, { forceRelay: true });
               }
             }, 3_000);
           }
@@ -334,13 +341,14 @@ export function useWebRTC() {
             return next;
           });
 
-          // Attempt ICE restart before a full teardown, unless the peer is
-          // stalled (it waits for Try again / Allow camera and retry)
+          // Go straight to a relay-forced rebuild, unless the peer is
+          // stalled (it waits for Try again / Allow camera and retry). A
+          // same-policy restart would just fail the same way again.
           if (state.watchdog.phase !== "stalled") {
             setTimeout(() => {
               const current = peerConnectionsRef.current.get(peerId);
               if (current?.pc.iceConnectionState === "failed") {
-                reconnectPeerRef.current?.(peerId, { forceRestart: true });
+                reconnectPeerRef.current?.(peerId, { forceRelay: true });
               }
             }, 2_000);
           }
@@ -425,7 +433,10 @@ export function useWebRTC() {
    * fails, or if there's no existing connection to restart.
    */
   const initiateConnectionToPeer = useCallback(
-    (peerId: string, options?: { forceRestart?: boolean }) => {
+    (
+      peerId: string,
+      options?: { forceRestart?: boolean; forceRelay?: boolean },
+    ) => {
       if (!session || !signalingRef.current) {
         console.error("Cannot initiate connection: no session or signaling");
         return;
@@ -436,7 +447,11 @@ export function useWebRTC() {
       if (existingState) {
         if (isConnectionHealthy(existingState)) return;
 
+        // iceTransportPolicy can only be set at construction time, so a
+        // relay-forced recovery always needs a brand-new RTCPeerConnection —
+        // skip the cheap in-place ICE restart and fall through to teardown.
         const canIceRestart =
+          !options?.forceRelay &&
           options?.forceRestart &&
           existingState.pc.signalingState !== "closed" &&
           existingState.pc.connectionState !== "closed";
@@ -486,7 +501,11 @@ export function useWebRTC() {
         forgetPeer(peerId);
       }
 
-      const state = createPeerConnectionForPeer(peerId, true);
+      const state = createPeerConnectionForPeer(
+        peerId,
+        true,
+        options?.forceRelay,
+      );
 
       state.makingOffer = true;
       state.pc
@@ -526,54 +545,6 @@ export function useWebRTC() {
     [session, createPeerConnectionForPeer, forgetPeer],
   );
 
-  // ─── restartIceForPeer ──────────────────────────────────────────────────────
-
-  /**
-   * Restarts ICE on the EXISTING connection (no teardown): restartIce(), then a
-   * fresh offer through signaling. The remote handles it via the offer path.
-   */
-  const restartIceForPeer = useCallback(
-    (peerId: string) => {
-      const state = peerConnectionsRef.current.get(peerId);
-      if (!state || !session || !signalingRef.current) return;
-
-      try {
-        state.pc.restartIce();
-      } catch (error) {
-        console.error(`restartIce() failed for ${peerId}:`, error);
-      }
-      state.isOfferer = true;
-
-      state.makingOffer = true;
-      state.pc
-        .createOffer()
-        .then(async (offer) => {
-          // A remote offer won the race while ours was being created: abandon
-          // this restart offer silently, keep the live state.
-          const sig = state.pc.signalingState;
-          if (sig !== "stable" && sig !== "have-local-offer") return;
-          await state.pc.setLocalDescription(offer);
-
-          const localDescription = state.pc.localDescription;
-          if (!localDescription) throw new Error("localDescription is null");
-
-          signalingRef.current!.send({
-            type: "offer",
-            sessionId: session.id,
-            peerId,
-            data: localDescription,
-          });
-        })
-        .catch((error) => {
-          console.error(`Failed to restart ICE for ${peerId}:`, error);
-        })
-        .finally(() => {
-          state.makingOffer = false;
-        });
-    },
-    [session],
-  );
-
   // ─── rebuildPeer ────────────────────────────────────────────────────────────
 
   /**
@@ -582,13 +553,13 @@ export function useWebRTC() {
    * is created, so an ICE restart after the camera grant still yields `.local`.
    */
   const rebuildPeer = useCallback(
-    (peerId: string) => {
+    (peerId: string, options?: { forceRelay?: boolean }) => {
       const state = peerConnectionsRef.current.get(peerId);
       if (!state) return;
       state.dataChannel?.close();
       state.pc.close();
       forgetPeer(peerId);
-      initiateConnectionToPeer(peerId);
+      initiateConnectionToPeer(peerId, { forceRelay: options?.forceRelay });
     },
     [forgetPeer, initiateConnectionToPeer],
   );
@@ -1003,27 +974,36 @@ export function useWebRTC() {
           // A stalled peer waits for a manual retry; no automatic reconnect loop
           if (state.watchdog.phase === "stalled") return;
           if (isConnectionBroken(state)) {
-            reconnectPeerRef.current?.(peerId, { forceRestart: true });
+            reconnectPeerRef.current?.(peerId, { forceRelay: true });
           }
         });
       }, 30_000);
 
       // ── Watchdog tick ────────────────────────────────────────────────────
-      // Every 1 s: auto-restart ICE once for peers stuck in checking, then
-      // mark them stalled so the UI can offer a retry.
+      // Every 1 s: two escalating auto-recovery attempts for peers stuck in
+      // checking, then mark them stalled so the UI can offer a retry.
+      //
+      //  Tier 1 ("restart", at 12 s): cheap in-place ICE restart — handles a
+      //  brief, ordinary network hiccup without discarding the connection.
+      //  Tier 2 ("restart-relay", at 24 s): if still stuck, a plain restart
+      //  is repeating candidate types that already failed to connect — most
+      //  often because mDNS never resolves on this network (iOS Personal
+      //  Hotspot) or carrier-NAT pairs don't hairpin. A relay-forced rebuild
+      //  sidesteps that entirely by going straight to TURN, which works
+      //  through any NAT independent of local address resolution.
+      //  36 s with neither tier working → "stall" and hand off to the help
+      //  card's manual retry (also relay-forced).
       //
       // Both sides run this same watchdog independently, starting their
       // "checking" clock at roughly the same real-world moment — so without
-      // arbitration, both hit the restart threshold together, each sends a
+      // arbitration, both hit each threshold together, each sends a
       // competing offer, and the offerer role flips back and forth every
-      // cycle. That's what repeated full offer/ICE/answer churn on a slow
-      // network (several rounds before one finally lands) turned out to be.
-      // Fix: apply the SAME polite/impolite split already used for the
-      // initial connection (handlePeerListUpdate) — only the impolite peer
-      // (lower id) is allowed to proactively send a restart offer. The
+      // cycle. Fix: apply the SAME polite/impolite split already used for
+      // the initial connection (handlePeerListUpdate) — only the impolite
+      // peer (lower id) is allowed to proactively send a restart offer. The
       // polite peer just waits for it; perfect negotiation (handleOffer)
-      // already applies that restart offer correctly when it arrives. If it
-      // never arrives, this peer's own watchdog still reaches "stalled" on
+      // already applies that offer correctly when it arrives. If it never
+      // arrives, this peer's own watchdog still reaches "stalled" on
       // schedule and the help card's manual retry ignores politeness.
       watchdogIntervalRef.current = setInterval(() => {
         if (!signalingRef.current?.isConnected()) return;
@@ -1034,10 +1014,13 @@ export function useWebRTC() {
           try {
             const result = tick(state.watchdog, now);
             state.watchdog = result.state;
-            if (result.action === "restart") {
+            if (result.action === "restart" || result.action === "restart-relay") {
               const isPolite = myId > peerId;
               if (!isPolite) {
-                restartIceRef.current?.(peerId);
+                reconnectPeerRef.current?.(peerId, {
+                  forceRestart: result.action === "restart",
+                  forceRelay: result.action === "restart-relay",
+                });
               }
             } else if (result.action === "stall") {
               setStalledPeers((prev) => new Set(prev).add(peerId));
@@ -1125,10 +1108,6 @@ export function useWebRTC() {
   }, [initiateConnectionToPeer]);
 
   useEffect(() => {
-    restartIceRef.current = restartIceForPeer;
-  }, [restartIceForPeer]);
-
-  useEffect(() => {
     stalledPeersRef.current = stalledPeers;
   }, [stalledPeers]);
 
@@ -1158,12 +1137,15 @@ export function useWebRTC() {
 
       // Signaling is up — inspect individual peer connections. Anything not
       // healthy (broken, or stuck mid-negotiation from while the tab was
-      // hidden) gets an ICE-restart nudge rather than waiting for the next
-      // periodic health-scan tick.
+      // hidden) gets a nudge rather than waiting for the next periodic
+      // health-scan tick. A peer that already escalated past the first
+      // auto-restart gets the relay-forced rebuild instead of repeating the
+      // same restart again; a fresh/early-stage one gets the cheap restart.
       peerConnectionsRef.current.forEach((state, peerId) => {
         if (!isConnectionHealthy(state)) {
+          const alreadyEscalated = state.watchdog.restarts >= 1;
           setTimeout(() => {
-            reconnectPeerRef.current?.(peerId, { forceRestart: true });
+            reconnectPeerRef.current?.(peerId, alreadyEscalated ? { forceRelay: true } : { forceRestart: true });
           }, 1_000);
         }
       });
@@ -1207,7 +1189,9 @@ export function useWebRTC() {
     (peerId: string) => {
       const state = peerConnectionsRef.current.get(peerId);
       if (!state || state.watchdog.phase === "connected") return;
-      rebuildPeer(peerId);
+      // By the time a user reaches for manual retry, automatic escalation
+      // already tried a plain restart — go straight to relay-forced.
+      rebuildPeer(peerId, { forceRelay: true });
     },
     [rebuildPeer],
   );
