@@ -677,23 +677,31 @@ export function useWebRTC() {
       // a manual reload.
 
       // "open" fires on initial connect AND on every successful reconnect.
+      let signalingHasOpenedBefore = false;
       signaling.on("open", () => {
-        // On reconnect, any in-progress peer connections are stale: their ICE
-        // candidates were exchanged over the old WS session and are now lost.
-        // Tear them down so handlePeerListUpdate can start fresh when the
-        // server re-sends the peer list.
-        peerConnectionsRef.current.forEach((state, peerId) => {
-          if (!isConnectionHealthy(state)) {
-            state.dataChannel?.close();
-            state.pc.close();
-            peerConnectionsRef.current.delete(peerId);
-            setReadyPeers((prev) => {
-              const next = new Set(prev);
-              next.delete(peerId);
-              return next;
-            });
-          }
-        });
+        const isReconnect = signalingHasOpenedBefore;
+        signalingHasOpenedBefore = true;
+
+        if (isReconnect) {
+          // On a genuine WS reconnect, any non-healthy peer connections are
+          // stale: their ICE candidates were exchanged over the old WS session
+          // and are now lost. Tear them down so handlePeerListUpdate (triggered
+          // by sendJoin below) can start fresh. Healthy connections (data
+          // channel open + pc connected) are preserved.
+          peerConnectionsRef.current.forEach((state, peerId) => {
+            if (!isConnectionHealthy(state)) {
+              state.dataChannel?.close();
+              state.pc.close();
+              peerConnectionsRef.current.delete(peerId);
+              setReadyPeers((prev) => {
+                const next = new Set(prev);
+                next.delete(peerId);
+                return next;
+              });
+            }
+          });
+        }
+
         sendJoin();
         setConnectionState("connecting");
       });
