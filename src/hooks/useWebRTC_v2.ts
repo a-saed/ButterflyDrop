@@ -1011,16 +1011,34 @@ export function useWebRTC() {
       // ── Watchdog tick ────────────────────────────────────────────────────
       // Every 1 s: auto-restart ICE once for peers stuck in checking, then
       // mark them stalled so the UI can offer a retry.
+      //
+      // Both sides run this same watchdog independently, starting their
+      // "checking" clock at roughly the same real-world moment — so without
+      // arbitration, both hit the restart threshold together, each sends a
+      // competing offer, and the offerer role flips back and forth every
+      // cycle. That's what repeated full offer/ICE/answer churn on a slow
+      // network (several rounds before one finally lands) turned out to be.
+      // Fix: apply the SAME polite/impolite split already used for the
+      // initial connection (handlePeerListUpdate) — only the impolite peer
+      // (lower id) is allowed to proactively send a restart offer. The
+      // polite peer just waits for it; perfect negotiation (handleOffer)
+      // already applies that restart offer correctly when it arrives. If it
+      // never arrives, this peer's own watchdog still reaches "stalled" on
+      // schedule and the help card's manual retry ignores politeness.
       watchdogIntervalRef.current = setInterval(() => {
         if (!signalingRef.current?.isConnected()) return;
         const now = Date.now();
+        const myId = peerIdRef.current;
         peerConnectionsRef.current.forEach((state, peerId) => {
           // One peer's failure must not skip the others
           try {
             const result = tick(state.watchdog, now);
             state.watchdog = result.state;
             if (result.action === "restart") {
-              restartIceRef.current?.(peerId);
+              const isPolite = myId > peerId;
+              if (!isPolite) {
+                restartIceRef.current?.(peerId);
+              }
             } else if (result.action === "stall") {
               setStalledPeers((prev) => new Set(prev).add(peerId));
             }
