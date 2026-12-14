@@ -18,6 +18,39 @@ import type { WebRTCConfig } from "@/types/webrtc";
  * rtcpMuxPolicy "require": RTCP is multiplexed onto the RTP port — halves
  * the number of ports that need to be opened through the NAT.
  */
+// Optional TURN server from environment (set VITE_TURN_SERVER, VITE_TURN_USERNAME,
+// VITE_TURN_CREDENTIAL in Vercel / .env.local for a production-grade relay).
+const envTurnServers: RTCIceServer[] = (() => {
+  const url = import.meta.env.VITE_TURN_SERVER as string | undefined;
+  const username = import.meta.env.VITE_TURN_USERNAME as string | undefined;
+  const credential = import.meta.env.VITE_TURN_CREDENTIAL as string | undefined;
+  if (url && username && credential) return [{ urls: url, username, credential }];
+  return [];
+})();
+
+// Open Relay Project — Metered's public free TURN relay (no signup required).
+// Credentials are intentionally public; usage is rate-limited per their fair-use policy.
+const openRelayServers: RTCIceServer[] = [
+  {
+    urls: "stun:openrelay.metered.ca:80",
+  },
+  {
+    urls: "turn:openrelay.metered.ca:80",
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
+  {
+    urls: "turn:openrelay.metered.ca:443",
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
+  {
+    urls: "turns:openrelay.metered.ca:443",
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
+];
+
 export const defaultWebRTCConfig: WebRTCConfig = {
   iceServers: [
     // Google STUN — two separate anycast clusters for redundancy
@@ -29,8 +62,8 @@ export const defaultWebRTCConfig: WebRTCConfig = {
     },
     // Cloudflare STUN — different network path, good global coverage
     { urls: "stun:stun.cloudflare.com:3478" },
-    // Metered open-relay — additional fallback with broad coverage
-    { urls: "stun:stun.relay.metered.ca:80" },
+    // TURN relay — custom from env vars if configured, otherwise Open Relay Project
+    ...(envTurnServers.length > 0 ? envTurnServers : openRelayServers),
   ],
 };
 

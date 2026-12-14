@@ -3,7 +3,9 @@
  *
  * Render's free tier spins down after ~15 min of inactivity.
  * These helpers let us detect a cold server and poll until it's ready,
- * so the WebSocket connection isn't attempted until HTTP responds.
+ * so the WebSocket connection isn't attempted until the server responds.
+ * If /health is blocked client-side (ad-blockers, Brave Shields), a bare
+ * WebSocket handshake is used as the readiness check instead.
  */
 
 import { SIGNALING_HTTP_URL } from '@/lib/signalingConfig'
@@ -53,10 +55,44 @@ export async function pingServer(
 
     clearTimeout(timer)
     return res.ok
-  } catch {
-    // AbortError, NetworkError, etc. — server not ready yet
-    return false
+  } catch (err) {
+    // AbortError = server slow / still cold → keep polling.
+    if (err instanceof DOMException && err.name === 'AbortError') return false
+    // Anything else fails instantly without reaching the server — typically an
+    // ad-blocker or Brave Shields killing the /health fetch. The WebSocket the
+    // app actually needs is usually not blocked, so probe that instead.
+    return probeWebSocket(httpUrl.replace(/^http/, 'ws'))
   }
+}
+
+/**
+ * Opens a bare WebSocket to the signaling server and closes it immediately.
+ * Returns true if the handshake succeeds within PING_TIMEOUT_MS.
+ * The server ignores connections that send no messages, so this is harmless.
+ */
+export function probeWebSocket(wsUrl: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    let ws: WebSocket
+    try {
+      ws = new WebSocket(wsUrl)
+    } catch {
+      resolve(false)
+      return
+    }
+    const finish = (ok: boolean) => {
+      clearTimeout(timer)
+      ws.onopen = ws.onerror = null
+      try {
+        ws.close()
+      } catch {
+        /* already closed */
+      }
+      resolve(ok)
+    }
+    const timer = setTimeout(() => finish(false), PING_TIMEOUT_MS)
+    ws.onopen = () => finish(true)
+    ws.onerror = () => finish(false)
+  })
 }
 
 /**

@@ -62,6 +62,32 @@ P2P file sharing via WebRTC DataChannels. No cloud, no accounts.
 - **Speed**: ~50-100 MB/s (LAN, <10MB), ~20-60 MB/s (LAN, >100MB)
 - **Bundle**: 826 KB (254 KB gzipped)
 
+## Deployment
+
+### Frontend (Vercel)
+
+The frontend is a static Vite app and works well on Vercel.
+
+Set the signaling server URL in Vercel environment variables:
+
+```env
+VITE_SIGNALING_URL=wss://<your-service>.onrender.com
+```
+
+### Signaling server (Render, free)
+
+The backend in `server/` is a long-lived Node WebSocket server (not a Vercel serverless function). Deploy it as a Render Web Service:
+
+1. Create a new Render Web Service from this repo (or use the root `render.yaml` Blueprint).
+2. Root directory: `server` (Docker deploy via `server/Dockerfile`).
+3. Set env vars:
+   - `NODE_ENV=production`
+   - `ALLOWED_ORIGINS=https://<your-vercel-domain>` (comma-separated if multiple)
+4. Health check path: `/health`
+5. Copy the Render URL into Vercel as `VITE_SIGNALING_URL` (`wss://...`) and redeploy the frontend.
+
+> Note: Render free web services can spin down when idle. The app already pings `/health` and shows a warmup overlay (`src/lib/serverWarmup.ts`). To reduce cold starts, add an external keepalive ping to `/health` every 5-10 minutes.
+
 ## Roadmap & Future Enhancements
 
 ### 🚧 In Progress / Planned

@@ -601,6 +601,7 @@ function AppContent() {
                 peers={peers}
                 selectedPeerId={selectedPeerId}
                 onPeerSelect={handlePeerSelect}
+                onRetryPeer={retryPeer}
                 hasFiles={selectedFiles.length > 0}
                 readyPeers={readyPeers}
                 stalledPeers={stalledPeers}

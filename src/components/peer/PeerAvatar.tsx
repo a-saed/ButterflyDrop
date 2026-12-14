@@ -6,6 +6,7 @@ import {
   Loader2,
   Check,
   Send,
+  RefreshCw,
 } from "lucide-react";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { cn } from "@/lib/utils";
@@ -24,6 +25,7 @@ interface PeerAvatarProps {
   position: { x: number; y: number };
   isSelected?: boolean;
   onClick?: () => void;
+  onRetry?: () => void;
   hasFiles?: boolean;
   isReady?: boolean;
   isStalled?: boolean;
@@ -66,6 +68,7 @@ export function PeerAvatar({
   position,
   isSelected,
   onClick,
+  onRetry,
   hasFiles,
   isReady = false,
   isStalled = false,
@@ -254,6 +257,25 @@ export function PeerAvatar({
               ? "Can't reach"
               : "Connecting…"}
         </span>
+
+        {!isReady && onRetry && (
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              onRetry();
+            }}
+            className={cn(
+              "flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium",
+              "bg-background/80 border border-border/50 text-muted-foreground",
+              "hover:text-foreground hover:border-border transition-colors duration-150",
+              "pointer-events-auto",
+            )}
+            title="Retry connection"
+          >
+            <RefreshCw className="h-2.5 w-2.5" />
+            Retry
+          </button>
+        )}
       </div>
     </div>
   );

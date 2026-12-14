@@ -23,6 +23,7 @@ interface PeerNetworkProps {
   peers: Peer[];
   selectedPeerId?: string;
   onPeerSelect?: (peerId: string) => void;
+  onRetryPeer?: (peerId: string) => void;
   hasFiles?: boolean;
   readyPeers?: string[];
   stalledPeers?: string[];
@@ -188,6 +189,7 @@ export function PeerNetwork({
   peers,
   selectedPeerId,
   onPeerSelect,
+  onRetryPeer,
   hasFiles,
   readyPeers = [],
   stalledPeers = [],
@@ -211,6 +213,7 @@ export function PeerNetwork({
             position={position}
             isSelected={selectedPeerId === peer.id}
             onClick={() => onPeerSelect?.(peer.id)}
+            onRetry={onRetryPeer ? () => onRetryPeer(peer.id) : undefined}
             hasFiles={hasFiles && selectedPeerId === peer.id}
             isReady={isReady}
             isStalled={stalledPeers.includes(peer.id)}
