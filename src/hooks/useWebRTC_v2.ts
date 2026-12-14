@@ -109,7 +109,19 @@ export function useWebRTC() {
    * Stored as a ref to break the circular dep:
    *   initiateConnectionToPeer → handlePeerListUpdate → initiateConnectionToPeer
    */
-  const reconnectPeerRef = useRef<((peerId: string) => void) | null>(null);
+  const reconnectPeerRef = useRef<
+    ((peerId: string, options?: { forceRestart?: boolean }) => void) | null
+  >(null);
+
+  /**
+   * Per-peer timestamp of when the connection last entered a non-healthy
+   * state (created, or started an ICE restart). The watchdog (health scan)
+   * uses this to detect connections that have been stuck for too long and
+   * need an active nudge, instead of waiting indefinitely for the browser's
+   * own ICE machinery to sort itself out. Cleared the moment the connection
+   * becomes healthy again.
+   */
+  const peerStuckSinceRef = useRef<Map<string, number>>(new Map());
 
   /**
    * Per-peer timers that cancel a polite-peer fallback initiation if the
@@ -148,6 +160,11 @@ export function useWebRTC() {
         hasMessageHandler: false,
       };
 
+      // Mark as stuck-since-now — cleared the moment it becomes healthy.
+      // Lets the watchdog catch a connection that never progresses past
+      // "connecting" at all, not just one that regresses from healthy.
+      peerStuckSinceRef.current.set(peerId, Date.now());
+
       // ── ICE candidate forwarding ─────────────────────────────────────────
       pc.onicecandidate = (event) => {
         if (event.candidate && signalingRef.current && session) {
@@ -174,6 +191,7 @@ export function useWebRTC() {
             iceDisconnectTimersRef.current.delete(peerId);
           }
           state.isConnected = true;
+          peerStuckSinceRef.current.delete(peerId);
           setReadyPeers((prev) => new Set(prev).add(peerId));
         } else if (connState === "failed" || connState === "closed") {
           state.isConnected = false;
@@ -184,11 +202,13 @@ export function useWebRTC() {
           });
 
           if (connState === "failed") {
-            // Schedule a reconnect attempt after a short back-off
+            // Prefer a lightweight ICE restart over a full teardown — it
+            // reuses the existing RTCPeerConnection/data channel and recovers
+            // noticeably faster.
             setTimeout(() => {
               const current = peerConnectionsRef.current.get(peerId);
               if (current?.pc.connectionState === "failed") {
-                reconnectPeerRef.current?.(peerId);
+                reconnectPeerRef.current?.(peerId, { forceRestart: true });
               }
             }, 3_000);
           }
@@ -208,6 +228,7 @@ export function useWebRTC() {
             iceDisconnectTimersRef.current.delete(peerId);
           }
           state.isConnected = true;
+          peerStuckSinceRef.current.delete(peerId);
           setReadyPeers((prev) => new Set(prev).add(peerId));
         } else if (iceState === "disconnected") {
           // ── Debounced removal ────────────────────────────────────────────
@@ -247,7 +268,7 @@ export function useWebRTC() {
           setTimeout(() => {
             const current = peerConnectionsRef.current.get(peerId);
             if (current?.pc.iceConnectionState === "failed") {
-              reconnectPeerRef.current?.(peerId);
+              reconnectPeerRef.current?.(peerId, { forceRestart: true });
             }
           }, 2_000);
         } else if (iceState === "closed") {
@@ -271,6 +292,7 @@ export function useWebRTC() {
 
         channel.onopen = () => {
           state.isConnected = true;
+          peerStuckSinceRef.current.delete(peerId);
           setReadyPeers((prev) => new Set(prev).add(peerId));
         };
 
@@ -317,25 +339,77 @@ export function useWebRTC() {
   // ─── initiateConnectionToPeer ────────────────────────────────────────────────
 
   /**
-   * Creates an RTCPeerConnection for `peerId` as the offerer, creates and
-   * sends an SDP offer via the signaling server.
+   * (Re)connects to `peerId`.
    *
    * Idempotent — skips silently if a healthy connection already exists.
-   * Tears down any unhealthy connection in the map before proceeding.
+   *
+   * With `forceRestart: true` and an existing, not-yet-dead peer connection,
+   * prefers an ICE restart (`createOffer({ iceRestart: true })`) on the SAME
+   * RTCPeerConnection/data channel over a full teardown+recreate. This is
+   * the standard WebRTC recovery pattern: it re-gathers ICE candidates and
+   * re-negotiates without destroying the data channel, so recovery is much
+   * faster and less visible to the user than starting completely from
+   * scratch. Falls back to a full teardown+recreate if the restart itself
+   * fails, or if there's no existing connection to restart.
    */
   const initiateConnectionToPeer = useCallback(
-    (peerId: string) => {
+    (peerId: string, options?: { forceRestart?: boolean }) => {
       if (!session || !signalingRef.current) {
         console.error("Cannot initiate connection: no session or signaling");
         return;
       }
 
-      // ── Skip if already healthy ──────────────────────────────────────────
       const existingState = peerConnectionsRef.current.get(peerId);
+
       if (existingState) {
         if (isConnectionHealthy(existingState)) return;
 
-        // Tear down the broken connection before creating a fresh one
+        const canIceRestart =
+          options?.forceRestart &&
+          existingState.pc.signalingState !== "closed" &&
+          existingState.pc.connectionState !== "closed";
+
+        if (canIceRestart) {
+          peerStuckSinceRef.current.set(peerId, Date.now());
+          existingState.isOfferer = true;
+
+          existingState.pc
+            .createOffer({ iceRestart: true })
+            .then((offer) => existingState.pc.setLocalDescription(offer))
+            .then(() => {
+              const localDescription = existingState.pc.localDescription;
+              if (!localDescription) {
+                throw new Error("localDescription is null");
+              }
+              signalingRef.current!.send({
+                type: "offer",
+                sessionId: session!.id,
+                peerId,
+                data: localDescription,
+              });
+            })
+            .catch((error) => {
+              console.warn(
+                `ICE restart failed for ${peerId}, falling back to full reconnect:`,
+                error,
+              );
+              existingState.dataChannel?.close();
+              existingState.pc.close();
+              peerConnectionsRef.current.delete(peerId);
+              setReadyPeers((prev) => {
+                const next = new Set(prev);
+                next.delete(peerId);
+                return next;
+              });
+              // Use the ref (not a direct self-call) — this callback can run
+              // after the component re-rendered and this closure is stale.
+              reconnectPeerRef.current?.(peerId);
+            });
+          return;
+        }
+
+        // No restart possible (already closed, or a fresh connection was
+        // requested) — tear down before creating a brand new one.
         existingState.dataChannel?.close();
         existingState.pc.close();
         peerConnectionsRef.current.delete(peerId);
@@ -677,31 +751,19 @@ export function useWebRTC() {
       // a manual reload.
 
       // "open" fires on initial connect AND on every successful reconnect.
-      let signalingHasOpenedBefore = false;
+      //
+      // IMPORTANT: this must NEVER touch peerConnectionsRef. The signaling
+      // WebSocket and the WebRTC peer connections are independent layers —
+      // once ICE/DTLS is established, a peer connection doesn't need the
+      // signaling socket at all. On a flaky network (mobile hotspot, carrier
+      // NAT) the signaling socket can cycle every few seconds while the P2P
+      // link itself is perfectly fine; tearing down "not currently healthy"
+      // peers on every such reconnect was literally the bug — it forced a
+      // brand new offer/ICE/answer cycle on every signaling hiccup, which
+      // looked like an infinite "Connected → Connecting" loop. Peer-connection
+      // health is managed entirely by the watchdog below (staleness timeout +
+      // ICE restart), not by signaling reconnect events.
       signaling.on("open", () => {
-        const isReconnect = signalingHasOpenedBefore;
-        signalingHasOpenedBefore = true;
-
-        if (isReconnect) {
-          // On a genuine WS reconnect, any non-healthy peer connections are
-          // stale: their ICE candidates were exchanged over the old WS session
-          // and are now lost. Tear them down so handlePeerListUpdate (triggered
-          // by sendJoin below) can start fresh. Healthy connections (data
-          // channel open + pc connected) are preserved.
-          peerConnectionsRef.current.forEach((state, peerId) => {
-            if (!isConnectionHealthy(state)) {
-              state.dataChannel?.close();
-              state.pc.close();
-              peerConnectionsRef.current.delete(peerId);
-              setReadyPeers((prev) => {
-                const next = new Set(prev);
-                next.delete(peerId);
-                return next;
-              });
-            }
-          });
-        }
-
         sendJoin();
         setConnectionState("connecting");
       });
@@ -767,18 +829,40 @@ export function useWebRTC() {
         throw error;
       }
 
-      // ── Periodic health scan ─────────────────────────────────────────────
-      // Every 30 s: re-initiate any connections that have gone broken without
-      // triggering a state-change event (can happen on some mobile browsers).
+      // ── Periodic health scan / stuck-connection watchdog ─────────────────
+      // Every 5 s:
+      //  1. Re-initiate any connection that's gone broken without triggering
+      //     a state-change event (happens on some mobile browsers).
+      //  2. Nudge any connection that's been stuck mid-negotiation (not
+      //     healthy, not yet "broken" either — e.g. "connecting"/"checking"
+      //     with no progress) for longer than STUCK_THRESHOLD_MS via an ICE
+      //     restart. This is what actually recovers a connection whose ICE
+      //     candidates were lost to a signaling hiccup, without depending on
+      //     the signaling socket's own reconnect events at all.
+      const STUCK_THRESHOLD_MS = 8_000;
       healthScanIntervalRef.current = setInterval(() => {
         if (!signalingRef.current?.isConnected()) return;
 
         peerConnectionsRef.current.forEach((state, peerId) => {
           if (isConnectionBroken(state)) {
-            reconnectPeerRef.current?.(peerId);
+            reconnectPeerRef.current?.(peerId, { forceRestart: true });
+            return;
+          }
+
+          if (isConnectionHealthy(state)) {
+            peerStuckSinceRef.current.delete(peerId);
+            return;
+          }
+
+          const stuckSince = peerStuckSinceRef.current.get(peerId);
+          if (stuckSince && Date.now() - stuckSince > STUCK_THRESHOLD_MS) {
+            // Throttle: reset the clock now so we don't fire again every
+            // tick while the restart we just sent is still in flight.
+            peerStuckSinceRef.current.set(peerId, Date.now());
+            reconnectPeerRef.current?.(peerId, { forceRestart: true });
           }
         });
-      }, 30_000);
+      }, 5_000);
     } catch (error) {
       console.error("WebRTC init failed:", error);
       setConnectionError("Failed to connect to signaling server");
@@ -813,6 +897,9 @@ export function useWebRTC() {
     // Cancel all ICE-disconnect debounce timers
     iceDisconnectTimersRef.current.forEach((timer) => clearTimeout(timer));
     iceDisconnectTimersRef.current.clear();
+
+    // Clear stuck-connection staleness tracking
+    peerStuckSinceRef.current.clear();
 
     // Close all peer connections
     peerConnectionsRef.current.forEach((state) => {
@@ -871,11 +958,14 @@ export function useWebRTC() {
         return;
       }
 
-      // Signaling is up — inspect individual peer connections
+      // Signaling is up — inspect individual peer connections. Anything not
+      // healthy (broken, or stuck mid-negotiation from while the tab was
+      // hidden) gets an ICE-restart nudge rather than waiting for the next
+      // periodic health-scan tick.
       peerConnectionsRef.current.forEach((state, peerId) => {
-        if (isConnectionBroken(state)) {
+        if (!isConnectionHealthy(state)) {
           setTimeout(() => {
-            reconnectPeerRef.current?.(peerId);
+            reconnectPeerRef.current?.(peerId, { forceRestart: true });
           }, 1_000);
         }
       });
