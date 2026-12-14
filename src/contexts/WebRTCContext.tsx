@@ -10,6 +10,7 @@ interface WebRTCContextValue {
   getQueuedMessagesForPeer: (peerId: string) => MessageEvent[];
   isPeerReady: (peerId: string) => boolean;
   readyPeers: string[];
+  retryPeer: (peerId: string) => void;
 }
 
 const WebRTCContext = createContext<WebRTCContextValue | undefined>(undefined);

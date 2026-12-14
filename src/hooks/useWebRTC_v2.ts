@@ -580,7 +580,7 @@ export function useWebRTC() {
               if (!peerConnectionsRef.current.has(peer.id)) {
                 initiateConnectionToPeer(peer.id);
               }
-            }, 6_000);
+            }, 2_000);
             politeTimeoutsRef.current.set(peer.id, timer);
           }
         }
@@ -678,6 +678,22 @@ export function useWebRTC() {
 
       // "open" fires on initial connect AND on every successful reconnect.
       signaling.on("open", () => {
+        // On reconnect, any in-progress peer connections are stale: their ICE
+        // candidates were exchanged over the old WS session and are now lost.
+        // Tear them down so handlePeerListUpdate can start fresh when the
+        // server re-sends the peer list.
+        peerConnectionsRef.current.forEach((state, peerId) => {
+          if (!isConnectionHealthy(state)) {
+            state.dataChannel?.close();
+            state.pc.close();
+            peerConnectionsRef.current.delete(peerId);
+            setReadyPeers((prev) => {
+              const next = new Set(prev);
+              next.delete(peerId);
+              return next;
+            });
+          }
+        });
         sendJoin();
         setConnectionState("connecting");
       });
@@ -895,5 +911,6 @@ export function useWebRTC() {
     getQueuedMessagesForPeer,
     isPeerReady,
     readyPeers: Array.from(readyPeers),
+    retryPeer: initiateConnectionToPeer,
   };
 }
