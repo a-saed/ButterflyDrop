@@ -15,6 +15,13 @@ import type {
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 8080;
 const SESSION_TIMEOUT = 30 * 60 * 1000; // 30 minutes
 const NODE_ENV = process.env.NODE_ENV || "development";
+// How long to wait before treating a dropped WebSocket as a real departure.
+// Covers the client's own reconnect back-off (1s, 1.5s, 2.25s, 3.4s, 5.1s —
+// ~13s cumulative by the 5th attempt) so a brief network blip (mobile data
+// hiccup, hotspot NAT renegotiation, Render proxy idle-close) never removes
+// the peer or tears down the session underneath a connection that is about
+// to come right back.
+const PEER_REMOVAL_GRACE_MS = 12 * 1000;
 
 // CORS configuration for production
 const PRODUCTION_ORIGINS = [
@@ -610,7 +617,7 @@ wss.on("connection", (ws: WebSocket, req: IncomingMessage) => {
     for (const [sessionId, session] of sessions.entries()) {
       if (!session.peers) continue;
 
-      // Find and remove the peer with this WebSocket connection
+      // Find the peer with this WebSocket connection
       let removedPeerId: string | null = null;
       let removedPeerName: string | null = null;
 
@@ -622,20 +629,41 @@ wss.on("connection", (ws: WebSocket, req: IncomingMessage) => {
       });
 
       if (removedPeerId) {
-        session.peers.delete(removedPeerId);
+        const peerId = removedPeerId;
+        const peerName = removedPeerName;
         console.log(
-          `Peer ${removedPeerName} (${removedPeerId}) left session ${sessionId}`,
+          `Peer ${peerName} (${peerId}) disconnected from session ${sessionId} — ` +
+            `waiting ${PEER_REMOVAL_GRACE_MS / 1000}s grace period for reconnect`,
         );
-        console.log(`Session ${sessionId} now has ${session.peers.size} peers`);
 
-        // Broadcast updated peer list to remaining peers
-        if (session.peers.size > 0) {
-          broadcastPeerList(sessionId);
-        } else {
-          // No peers left, clean up session
-          sessions.delete(sessionId);
-          console.log(`Session ${sessionId} deleted (no peers remaining)`);
-        }
+        // Don't remove the peer (or the session) immediately — a dropped
+        // WebSocket is often a transient blip, not a real departure, and the
+        // client's own reconnect logic will re-send "session-join" with the
+        // same peerId within a few seconds. The join handler above already
+        // treats that as a reconnection and swaps in the new `ws` reference.
+        // Only remove if, after the grace period, the peer entry still points
+        // at *this* closed connection (i.e. no reconnection replaced it).
+        setTimeout(() => {
+          const currentSession = sessions.get(sessionId);
+          const currentPeer = currentSession?.peers?.get(peerId);
+          if (!currentSession || !currentPeer || currentPeer.ws !== ws) return;
+
+          currentSession.peers!.delete(peerId);
+          console.log(
+            `Peer ${peerName} (${peerId}) removed from session ${sessionId} ` +
+              `(grace period expired, no reconnect)`,
+          );
+          console.log(
+            `Session ${sessionId} now has ${currentSession.peers!.size} peers`,
+          );
+
+          if (currentSession.peers!.size > 0) {
+            broadcastPeerList(sessionId);
+          } else {
+            sessions.delete(sessionId);
+            console.log(`Session ${sessionId} deleted (no peers remaining)`);
+          }
+        }, PEER_REMOVAL_GRACE_MS);
       }
 
       // Legacy cleanup for backward compatibility
