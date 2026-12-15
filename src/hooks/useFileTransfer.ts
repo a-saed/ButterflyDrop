@@ -16,14 +16,18 @@ import {
   DrainStalledError,
 } from "@/lib/webrtc/waitForBufferDrain";
 
-// Simplified message types - no ACKs needed
+// Transfer message types with ACK support for resilience
 interface TransferMessage {
-  type: "metadata" | "chunk" | "transfer-complete" | "transfer-aborted";
+  type: "metadata" | "chunk" | "transfer-complete" | "transfer-aborted" | "chunk-ack" | "resume";
   fileId?: string;
   sequenceNumber?: number;
   isLastChunk?: boolean;
   timestamp?: number;
   data?: TransferMetadata;
+  /** For chunk-ack: highest sequence successfully received */
+  ackedUpTo?: number;
+  /** For resume: which sequence to resume from */
+  resumeFrom?: number;
 }
 
 // Received file with its data
@@ -134,17 +138,21 @@ export function useFileTransfer() {
 
   const receivedFilesBackupRef = useRef<ReceivedFile[]>([]);
 
-  // Sending state
+  // Sending state with ACK tracking for resume capability
   const sendingRef = useRef<{
     active: boolean;
     startTime: number;
     totalBytes: number;
     bytesTransferred: number;
+    ackedUpTo: number; // highest sequence ACK'd by receiver
+    totalChunks: number; // total chunks to send
   }>({
     active: false,
     startTime: 0,
     totalBytes: 0,
     bytesTransferred: 0,
+    ackedUpTo: -1,
+    totalChunks: 0,
   });
 
   const setupChannelsRef = useRef<Set<string>>(new Set());
@@ -331,6 +339,19 @@ export function useFileTransfer() {
           // between transfers. No payload, nothing to act on.
           if ((message.type as string) === "__keepalive") return;
 
+          // ── Chunk ACK (receiver → sender) ───────────────────────────────
+          // Receiver confirms chunks received. Sender uses this for resume
+          // capability — if transfer fails, resume from ackedUpTo + 1.
+          if (message.type === "chunk-ack" && message.ackedUpTo !== undefined) {
+            if (sendingRef.current.active) {
+              sendingRef.current.ackedUpTo = message.ackedUpTo;
+              console.log(
+                `✅ Sender received ACK up to chunk ${message.ackedUpTo}/${sendingRef.current.totalChunks - 1}`,
+              );
+            }
+            return;
+          }
+
           // ── Sync control messages ──────────────────────────────────────────
           // These are thin JSON envelopes used by useFolderSync to coordinate a
           // sync session.  They don't carry file bytes so they're handled here
@@ -507,6 +528,22 @@ export function useFileTransfer() {
             `💾 Chunk ${seq} for ${fileId.slice(0, 8)}... (${chunk.byteLength} bytes) - total: ${chunks.length} chunks`,
           );
 
+          // Send ACK periodically (every 10 chunks) so sender can resume if transfer fails
+          if (chunks.length % 10 === 0) {
+            try {
+              const dataChannel = event.target as RTCDataChannel;
+              dataChannel.send(
+                JSON.stringify({
+                  type: "chunk-ack",
+                  ackedUpTo: seq,
+                  timestamp: Date.now(),
+                }),
+              );
+            } catch (error) {
+              console.warn("Failed to send chunk ACK:", error);
+            }
+          }
+
           // Clear pending
           receiver.pendingFileId = undefined;
           receiver.pendingSequence = undefined;
@@ -657,20 +694,29 @@ export function useFileTransfer() {
       peerName: string,
       /** Optional: set to folder name when this is a folder-sync transfer */
       folderName?: string,
+      /** Optional: resume from this chunk sequence (for retry after failure) */
+      resumeFromChunk?: number,
     ) => {
       if (!dataChannel || dataChannel.readyState !== "open") {
         throw new Error("Data channel not open");
       }
 
-      console.log(`🚀 Sending ${files.length} files to ${peerName}`);
+      console.log(
+        resumeFromChunk !== undefined
+          ? `🔄 Resuming transfer to ${peerName} from chunk ${resumeFromChunk}`
+          : `🚀 Sending ${files.length} files to ${peerName}`,
+      );
 
       const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
+      const isResume = resumeFromChunk !== undefined && resumeFromChunk >= 0;
 
       sendingRef.current = {
         active: true,
-        startTime: Date.now(),
+        startTime: isResume ? Date.now() : Date.now(),
         totalBytes,
-        bytesTransferred: 0,
+        bytesTransferred: isResume ? resumeFromChunk * 16 * 1024 : 0, // rough estimate
+        ackedUpTo: isResume ? resumeFromChunk - 1 : -1,
+        totalChunks: 0,
       };
 
       setState((prev) => ({
@@ -743,8 +789,10 @@ export function useFileTransfer() {
             chunks.push(chunk);
           }
 
-          // Send chunks in windows
-          let chunkIndex = 0;
+          // Send chunks in windows (skip already-sent chunks if resuming)
+          let chunkIndex = isResume && resumeFromChunk !== undefined ? resumeFromChunk : 0;
+          sendingRef.current.totalChunks = chunks.length;
+
           while (chunkIndex < chunks.length) {
             if (dataChannel.readyState !== "open") {
               throw new Error("Connection lost");
@@ -780,7 +828,7 @@ export function useFileTransfer() {
               sendingRef.current.bytesTransferred += chunk.byteLength;
 
               console.log(
-                `📤 Sent chunk ${w}/${chunks.length - 1} (${chunk.byteLength} bytes)`,
+                `📤 Sent chunk ${w}/${chunks.length - 1} (${chunk.byteLength} bytes)${isResume && w >= (resumeFromChunk ?? 0) ? " [resumed]" : ""}`,
               );
             }
 
@@ -843,20 +891,30 @@ export function useFileTransfer() {
         sendingRef.current.active = false;
       } catch (error) {
         console.error(`Send error:`, error);
+
+        // On connection loss, offer resume capability
+        const isResumable =
+          sendingRef.current.ackedUpTo >= 0 &&
+          sendingRef.current.ackedUpTo < sendingRef.current.totalChunks - 1;
+        const resumeHint = isResumable
+          ? ` (can resume from chunk ${sendingRef.current.ackedUpTo + 1})`
+          : "";
+
         setState((prev) => ({
           ...prev,
           isSending: false,
           sendError:
             error instanceof ChannelClosedError
-              ? "Connection lost"
+              ? `Connection lost${resumeHint}`
               : error instanceof DrainStalledError
-                ? "Transfer stalled — check the connection and try again"
+                ? `Transfer stalled — check the connection and try again${resumeHint}`
                 : error instanceof Error
                   ? error.message
                   : "Unknown error",
           sendingToPeer: null,
         }));
         sendingRef.current.active = false;
+
         // Tell the receiver to reset if the channel is still usable
         if (dataChannel.readyState === "open") {
           try {

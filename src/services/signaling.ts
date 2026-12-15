@@ -66,6 +66,13 @@ export class SignalingClient {
   private eventHandlers: Map<SignalingEventType, Set<SignalingEventHandler>> =
     new Map();
 
+  // ─── Reconnect callback ────────────────────────────────────────────────────
+  /**
+   * Optional callback when a reconnect attempt is about to happen.
+   * Used by the hotspot detector to track signaling instability.
+   */
+  private onReconnectAttempt: ((now: number) => void) | null = null;
+
   // ─────────────────────────────────────────────────────────────────────────
 
   constructor(url: string = "ws://localhost:8080") {
@@ -218,6 +225,14 @@ export class SignalingClient {
     return this.ws?.readyState === WebSocket.OPEN;
   }
 
+  /**
+   * Set a callback to be invoked when a reconnect attempt is about to be scheduled.
+   * Used by the hotspot detector to track signaling instability.
+   */
+  setOnReconnectAttempt(callback: (now: number) => void): void {
+    this.onReconnectAttempt = callback;
+  }
+
   // =========================================================================
   // Heartbeat
   // =========================================================================
@@ -272,6 +287,9 @@ export class SignalingClient {
     }
 
     this.reconnectAttempts++;
+
+    // Notify hotspot detector (if installed)
+    this.onReconnectAttempt?.(Date.now());
 
     // Exponential back-off: 1 s, 1.5 s, 2.25 s … capped at maxReconnectDelayMs
     const exponential = Math.min(

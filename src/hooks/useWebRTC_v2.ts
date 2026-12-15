@@ -28,6 +28,7 @@ import {
 } from "@/lib/webrtc/revealLocalAddress";
 import { parseCandidate } from "@/lib/webrtc/hotspotCandidates";
 import { SIGNALING_URL } from "@/lib/signalingConfig";
+import { HotspotDetector } from "@/lib/webrtc/hotspotDetector";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -194,6 +195,9 @@ export function useWebRTC() {
   const healthScanIntervalRef = useRef<ReturnType<typeof setInterval> | null>(
     null,
   );
+
+  /** Hotspot detector tracks signaling instability. */
+  const hotspotDetectorRef = useRef(new HotspotDetector());
 
   /** Drops a peer's state and clears it from the ready and stalled sets. */
   const forgetPeer = useCallback((peerId: string) => {
@@ -908,6 +912,11 @@ export function useWebRTC() {
       const signaling = new SignalingClient(SIGNALING_URL);
       signalingRef.current = signaling;
 
+      // Wire hotspot detector to track reconnect events
+      signaling.setOnReconnectAttempt((now) => {
+        hotspotDetectorRef.current.recordReconnect(now);
+      });
+
       // Tiny yield so the state update above can propagate before we send
       // the session-join (avoids a "myPeerId not set yet" warning).
       await new Promise((resolve) => setTimeout(resolve, 50));
@@ -1071,11 +1080,31 @@ export function useWebRTC() {
         if (!signalingRef.current?.isConnected()) return;
         const now = Date.now();
         const myId = peerIdRef.current;
+        const isHotspot = hotspotDetectorRef.current.isHotspot();
+
         peerConnectionsRef.current.forEach((state, peerId) => {
           // One peer's failure must not skip the others
           try {
             const result = tick(state.watchdog, now);
             state.watchdog = result.state;
+
+            // On hotspot, if checking for >6s, escalate to relay immediately
+            if (
+              isHotspot &&
+              state.watchdog.phase === "checking" &&
+              now - state.watchdog.since >= 6_000 &&
+              state.watchdog.restarts === 0
+            ) {
+              const isPolite = myId > peerId;
+              if (!isPolite) {
+                console.warn(
+                  `[Hotspot] Peer ${peerId} stuck checking for 6s on hotspot — fast-escalating to relay`,
+                );
+                reconnectPeerRef.current?.(peerId, { forceRelay: true });
+              }
+              return;
+            }
+
             if (result.action === "restart" || result.action === "restart-relay") {
               const isPolite = myId > peerId;
               if (!isPolite) {
