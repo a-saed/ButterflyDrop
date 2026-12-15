@@ -778,24 +778,20 @@ export function useWebRTC() {
       otherPeers.forEach((peer) => {
         const existingState = peerConnectionsRef.current.get(peer.id);
 
-        if (existingState) {
-          if (isConnectionHealthy(existingState)) {
-            // Already good — nothing to do
-            return;
-          }
-          if (isConnectionBroken(existingState)) {
-            // Broken — tear down and fall through to reconnect
-            existingState.dataChannel?.close();
-            existingState.pc.close();
-            forgetPeer(peer.id);
-            // fall through to the "new peer" logic below
-          } else {
-            // Mid-negotiation (connecting/checking) — leave it alone
-            return;
-          }
-        }
+        // A peer we already have state for — healthy, negotiating, or
+        // recovering from a failure — is owned entirely by the watchdog
+        // tick and the connection's own event handlers (onconnectionstate-
+        // change / oniceconnectionstatechange), both of which already
+        // escalate through restart -> relay-rebuild -> stall. The server
+        // re-broadcasts the peer list on every signaling reconnect, which
+        // on a flaky network can be every few seconds — independently
+        // tearing down and reconnecting here on top of that raced the
+        // watchdog's own recovery and reset its progress before it ever
+        // got a chance to stabilize. Only a genuinely new peer gets
+        // initiated from here.
+        if (existingState) return;
 
-        // ── New (or freshly cleaned) peer ──────────────────────────────────
+        // ── New peer ─────────────────────────────────────────────────────
         const isPolite = myId > peer.id;
 
         if (!isPolite) {
@@ -818,7 +814,7 @@ export function useWebRTC() {
         }
       });
     },
-    [setPeers, initiateConnectionToPeer, forgetPeer],
+    [setPeers, initiateConnectionToPeer],
   );
 
   // ─── Public accessors ────────────────────────────────────────────────────────
