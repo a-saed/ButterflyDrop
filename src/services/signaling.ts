@@ -4,6 +4,12 @@ type SignalingEventType = "message" | "open" | "close" | "error";
 type SignalingEventHandler = (data?: unknown) => void;
 
 /**
+ * Close code the server sends when a newer socket claims this peer ID.
+ * Must match the value in server/src/index.ts.
+ */
+const SUPERSEDED_CLOSE_CODE = 4001;
+
+/**
  * WebSocket signaling client for WebRTC connection setup.
  *
  * Key improvements over the previous version:
@@ -127,10 +133,20 @@ export class SignalingClient {
       };
 
       // ── onclose ────────────────────────────────────────────────────────
-      this.ws.onclose = () => {
+      this.ws.onclose = (event) => {
         clearTimeout(connectionTimeout);
         this.stopHeartbeat();
         this.emit("close");
+
+        // 4001 = superseded: another socket claimed this peer ID. Reconnecting
+        // would reclaim it, close the socket that replaced us, and leave the
+        // two sockets closing each other indefinitely.
+        if (event.code === SUPERSEDED_CLOSE_CODE) {
+          console.warn(
+            "[SignalingClient] Connection superseded by a newer one — not reconnecting",
+          );
+          return;
+        }
 
         if (!this.isIntentionallyClosed) {
           // Unintentional close — schedule a reconnect attempt

@@ -99,35 +99,41 @@ export function getDeviceName(): string {
 }
 
 /**
- * Generate a unique peer ID for this device
- * Uses localStorage to persist peer ID across sessions
- * This prevents duplicate peers when page refreshes
+ * Generate the signaling peer ID for this browser tab.
+ *
+ * Stored in sessionStorage, NOT localStorage. This ID identifies one
+ * *connection* (one tab), not the device. localStorage is shared across every
+ * tab of a browser, so a stored ID made all of them claim the same signaling
+ * identity — and the server answers a duplicate ID by closing the older
+ * socket, whose client then reconnects and closes the newer one, forever.
+ *
+ * sessionStorage is per-tab and survives a reload, which is exactly the
+ * lifetime this ID needs: a refreshed tab reconnects as itself, so the
+ * server's reconnect grace period still works, while a second tab is a
+ * genuinely separate peer.
  */
 export function generatePeerId(): string {
   const STORAGE_KEY = "butterfly-drop-peer-id";
 
-  // Check if we already have a peer ID stored
   try {
-    const stored = localStorage.getItem(STORAGE_KEY);
+    const stored = sessionStorage.getItem(STORAGE_KEY);
     if (stored) {
       return stored;
     }
   } catch {
     console.warn(
-      "[deviceUtils] ⚠️ localStorage not available, generating new ID",
+      "[deviceUtils] ⚠️ sessionStorage not available, generating new ID",
     );
   }
 
-  // Generate new peer ID
   const timestamp = Date.now().toString(36);
   const random = Math.random().toString(36).substring(2, 9);
   const peerId = `${timestamp}-${random}`;
 
-  // Store for future use
   try {
-    localStorage.setItem(STORAGE_KEY, peerId);
+    sessionStorage.setItem(STORAGE_KEY, peerId);
   } catch {
-    console.warn("[deviceUtils] ⚠️ Could not store peer ID in localStorage");
+    console.warn("[deviceUtils] ⚠️ Could not store peer ID in sessionStorage");
   }
 
   return peerId;

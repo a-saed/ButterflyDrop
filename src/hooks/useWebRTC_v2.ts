@@ -174,6 +174,17 @@ export function useWebRTC() {
     Map<string, ReturnType<typeof setTimeout>>
   >(new Map());
 
+  /**
+   * Last-known name/deviceType per peer, so a peer we still have a live data
+   * channel to can stay in the session list after signaling drops them.
+   */
+  const peerMetaRef = useRef<
+    Map<
+      string,
+      { id: string; name: string; deviceType: string; isOnline: boolean }
+    >
+  >(new Map());
+
   /** Handle for the 1-second watchdog tick interval. */
   const watchdogIntervalRef = useRef<ReturnType<typeof setInterval> | null>(
     null,
@@ -770,8 +781,29 @@ export function useWebRTC() {
           isOnline: true,
         }));
 
-      // Update the session peer list regardless of connection state
-      setPeers(otherPeers);
+      otherPeers.forEach((peer) => peerMetaRef.current.set(peer.id, peer));
+
+      // ── Signaling presence is not connection truth ────────────────────────
+      // Once a data channel is open it needs no signaling at all — it can keep
+      // carrying files perfectly while the signaling socket is down. The
+      // server still drops a peer whose socket lapses past its grace period
+      // and broadcasts a shortened list; taking that at face value removed a
+      // peer we were actively connected to, and the UI showed the transfer
+      // path dying ("Connected" -> "Connecting") when nothing had happened to
+      // it. So: re-add any peer the server left out that we still hold an
+      // open data channel to. A peer that genuinely left closes its channel,
+      // which drops it from here on its own.
+      const listed = new Set(otherPeers.map((peer) => peer.id));
+      const connectedButUnlisted: typeof otherPeers = [];
+
+      peerConnectionsRef.current.forEach((state, peerId) => {
+        if (listed.has(peerId)) return;
+        if (state.dataChannel?.readyState !== "open") return;
+        const meta = peerMetaRef.current.get(peerId);
+        if (meta) connectedButUnlisted.push(meta);
+      });
+
+      setPeers([...otherPeers, ...connectedButUnlisted]);
 
       if (otherPeers.length === 0) return;
 

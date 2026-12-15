@@ -203,7 +203,13 @@ function handleMessage(ws: WebSocket, message: SignalingMessage) {
             console.log(`   🔄 Different connection, treating as reconnection`);
             console.log(`   Closing old connection and updating...`);
             try {
-              existingPeer.ws.close();
+              // 4001 = "superseded": this peer ID was claimed by a newer
+              // socket. The closed client MUST NOT reconnect — if it does, it
+              // reclaims the ID, supersedes the socket that just replaced it,
+              // and the two sockets close each other forever. (That war is
+              // what filled the logs when two tabs shared a localStorage peer
+              // ID.) The client honours this code in SignalingClient.onclose.
+              existingPeer.ws.close(4001, "superseded");
             } catch (e) {
               console.log(`   Failed to close old connection:`, e);
             }
