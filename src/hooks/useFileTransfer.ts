@@ -325,6 +325,12 @@ export function useFileTransfer() {
         if (typeof event.data === "string") {
           const message: TransferMessage = JSON.parse(event.data);
 
+          // ── NAT keepalive ────────────────────────────────────────────────
+          // Pure app-level ping (useWebRTC_v2's setupDataChannelHandlers) to
+          // keep the carrier/hotspot NAT's UDP mapping from timing out
+          // between transfers. No payload, nothing to act on.
+          if ((message.type as string) === "__keepalive") return;
+
           // ── Sync control messages ──────────────────────────────────────────
           // These are thin JSON envelopes used by useFolderSync to coordinate a
           // sync session.  They don't carry file bytes so they're handled here

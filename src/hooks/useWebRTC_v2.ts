@@ -371,12 +371,37 @@ export function useWebRTC() {
       const setupDataChannelHandlers = (channel: RTCDataChannel) => {
         channel.binaryType = "arraybuffer";
 
+        // Carrier/hotspot NATs often drop the UDP mapping for this peer
+        // connection well before the browser's own ICE consent-freshness
+        // checks would notice — on iOS Personal Hotspot specifically this
+        // can be well under a minute. Left alone, that silently kills the
+        // path: ICE eventually sees it as disconnected/failed and the
+        // watchdog rebuilds — which is the "Connected" -> "Connecting" flap.
+        // A small app-level ping every 5 s generates enough outbound
+        // traffic to keep the NAT mapping refreshed independent of transfer
+        // activity. The peer filters it out before it reaches file-transfer
+        // parsing (useFileTransfer's "__keepalive" check).
+        let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+
         channel.onopen = () => {
           state.isConnected = true;
           setReadyPeers((prev) => new Set(prev).add(peerId));
+
+          keepaliveTimer = setInterval(() => {
+            if (channel.readyState !== "open") return;
+            try {
+              channel.send(JSON.stringify({ type: "__keepalive" }));
+            } catch (error) {
+              console.warn(`Keepalive send failed for ${peerId}:`, error);
+            }
+          }, 5_000);
         };
 
         channel.onclose = () => {
+          if (keepaliveTimer !== null) {
+            clearInterval(keepaliveTimer);
+            keepaliveTimer = null;
+          }
           state.isConnected = false;
           setReadyPeers((prev) => {
             const next = new Set(prev);
