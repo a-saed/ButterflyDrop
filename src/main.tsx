@@ -11,6 +11,36 @@ if (!document.documentElement.classList.contains('dark') && !localStorage.getIte
   document.documentElement.classList.add('dark')
 }
 
+// ─── Service worker: actually pick up new builds ─────────────────────────────
+// The generated sw.js uses skipWaiting + clientsClaim, so a new worker takes
+// control as soon as it is fetched — but the page keeps executing the bundle it
+// booted with, so a device can keep running a weeks-old build indefinitely.
+// An installed iOS PWA is also unreliable about re-checking sw.js on relaunch.
+// So: poll for updates, and reload once a new worker takes over.
+if ('serviceWorker' in navigator) {
+  const UPDATE_CHECK_MS = 60_000
+
+  // True only when this page loaded under an existing worker. The first-ever
+  // activation also fires controllerchange, and there is nothing stale to
+  // replace then.
+  const hadController = Boolean(navigator.serviceWorker.controller)
+  let reloading = false
+
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || reloading) return
+    reloading = true
+    window.location.reload()
+  })
+
+  navigator.serviceWorker.ready
+    .then((registration) => {
+      setInterval(() => void registration.update(), UPDATE_CHECK_MS)
+    })
+    .catch(() => {
+      // No registration (unsupported or blocked) — nothing to keep fresh.
+    })
+}
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <App />

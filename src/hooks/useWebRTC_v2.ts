@@ -895,13 +895,22 @@ export function useWebRTC() {
       // async operation so it's available when the peer-list arrives.
       setMyPeerId(myId);
 
+      // ── Build signaling client ───────────────────────────────────────────
+      // Constructed and published to the ref BEFORE any await. The visibility/
+      // focus recovery path reads a null signalingRef as "no client at all"
+      // and responds by clearing hasInitializedRef and calling initialize()
+      // again — so every await before this line is a window in which one of
+      // those events (which fire constantly on mobile) spawns a SECOND client
+      // and socket for this same tab. The loser of that race is orphaned:
+      // still open, still joined under the same peer ID, referenced by
+      // nothing and so never closed, until the server supersedes it. That is
+      // the duplicate same-peer-ID join churn in the logs.
+      const signaling = new SignalingClient(SIGNALING_URL);
+      signalingRef.current = signaling;
+
       // Tiny yield so the state update above can propagate before we send
       // the session-join (avoids a "myPeerId not set yet" warning).
       await new Promise((resolve) => setTimeout(resolve, 50));
-
-      // ── Build signaling client ───────────────────────────────────────────
-      const signaling = new SignalingClient(SIGNALING_URL);
-      signalingRef.current = signaling;
 
       // ── session-join helper ──────────────────────────────────────────────
       // Defined before any connect() call so the "open" handler below can
