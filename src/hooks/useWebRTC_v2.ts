@@ -199,21 +199,6 @@ export function useWebRTC() {
   /** Hotspot detector tracks signaling instability. */
   const hotspotDetectorRef = useRef(new HotspotDetector());
 
-  /**
-   * Returns true if the connection to this peer should force relay-only
-   * transport. On mobile devices (iOS Personal Hotspot, Android tethering),
-   * direct peer-to-peer rarely works because the carrier NAT doesn't hairpin
-   * and mDNS candidates don't resolve. Going straight to TURN relay bypasses
-   * NAT entirely — slightly slower bandwidth but reliable connection in ~2s
-   * instead of 20+ seconds of failed direct attempts.
-   */
-  const shouldForceRelayForPeer = useCallback((peerId: string): boolean => {
-    const myType = deviceTypeRef.current;
-    const peerType = peerMetaRef.current.get(peerId)?.deviceType;
-    const isMobile = (t: string | undefined) => t === "mobile" || t === "tablet";
-    return isMobile(myType) || isMobile(peerType);
-  }, []);
-
   /** Drops a peer's state and clears it from the ready and stalled sets. */
   const forgetPeer = useCallback((peerId: string) => {
     peerConnectionsRef.current.delete(peerId);
@@ -677,9 +662,6 @@ export function useWebRTC() {
         }
       }
 
-      // Force relay if either peer is mobile — carrier NAT rarely allows direct
-      const forceRelay = shouldForceRelayForPeer(peerId);
-
       // The far side rebuilt its PeerConnection (camera reveal or Try again):
       // a new DTLS fingerprint means our old connection can never match it,
       // so replace it with a fresh answerer.
@@ -690,13 +672,13 @@ export function useWebRTC() {
           state.dataChannel?.close();
           state.pc.close();
           forgetPeer(peerId);
-          state = createPeerConnectionForPeer(peerId, false, forceRelay);
+          state = createPeerConnectionForPeer(peerId, false);
         }
       }
 
       // Create the peer connection (as answerer) if it doesn't exist yet
       if (!state) {
-        state = createPeerConnectionForPeer(peerId, false, forceRelay);
+        state = createPeerConnectionForPeer(peerId, false);
       }
 
       const current = state;
@@ -730,7 +712,7 @@ export function useWebRTC() {
         }
       }
     },
-    [session, createPeerConnectionForPeer, forgetPeer, shouldForceRelayForPeer],
+    [session, createPeerConnectionForPeer, forgetPeer],
   );
 
   // ─── handleAnswer ────────────────────────────────────────────────────────────
@@ -847,12 +829,10 @@ export function useWebRTC() {
 
         // ── New peer ─────────────────────────────────────────────────────
         const isPolite = myId > peer.id;
-        // Force relay if either side is mobile — direct rarely works on hotspot
-        const forceRelay = shouldForceRelayForPeer(peer.id);
 
         if (!isPolite) {
           // Impolite: send the offer right away
-          initiateConnectionToPeer(peer.id, { forceRelay });
+          initiateConnectionToPeer(peer.id);
         } else {
           // Polite: give the remote side 6 s to send us an offer first.
           // If it doesn't arrive (lost message, asymmetric join, etc.) we
@@ -862,7 +842,7 @@ export function useWebRTC() {
               politeTimeoutsRef.current.delete(peer.id);
               // Only self-initiate if we still don't have a connection
               if (!peerConnectionsRef.current.has(peer.id)) {
-                initiateConnectionToPeer(peer.id, { forceRelay });
+                initiateConnectionToPeer(peer.id);
               }
             }, 2_000);
             politeTimeoutsRef.current.set(peer.id, timer);
@@ -870,7 +850,7 @@ export function useWebRTC() {
         }
       });
     },
-    [setPeers, initiateConnectionToPeer, shouldForceRelayForPeer],
+    [setPeers, initiateConnectionToPeer],
   );
 
   // ─── Public accessors ────────────────────────────────────────────────────────
