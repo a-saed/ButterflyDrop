@@ -2,6 +2,11 @@
 
 P2P file sharing via WebRTC DataChannels. No cloud, no accounts.
 
+## Docs
+
+- [Connectivity & TURN](docs/architecture/connectivity-and-turn.md) — how P2P
+  connections work, TURN setup, debugging "Connecting" loops
+
 ## Architecture
 
 ```
