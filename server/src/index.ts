@@ -543,10 +543,107 @@ function handleMessage(ws: WebSocket, message: SignalingMessage) {
 }
 
 // Create HTTP server for health checks + BDP relay
-const httpServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+// ── Cloudflare TURN credentials cache ────────────────────────────────────────
+// Short-lived credentials from Cloudflare's Realtime TURN service. The server
+// caches them for most of their TTL (we request 24h, serve for 23h) to avoid
+// hitting Cloudflare's API on every client page load.
+interface CachedTurnCreds {
+  iceServers: unknown;
+  expiresAt: number;
+}
+let cachedTurnCreds: CachedTurnCreds | null = null;
+
+async function fetchCloudflareTurnCreds(): Promise<CachedTurnCreds | null> {
+  const keyId = process.env.CLOUDFLARE_TURN_KEY_ID;
+  const apiToken = process.env.CLOUDFLARE_TURN_API_TOKEN;
+
+  if (!keyId || !apiToken) {
+    console.warn("[TURN] Cloudflare TURN env vars missing — endpoint will 503");
+    return null;
+  }
+
+  // Serve from cache if still valid
+  if (cachedTurnCreds && Date.now() < cachedTurnCreds.expiresAt - 60_000) {
+    return cachedTurnCreds;
+  }
+
+  const ttl = 86400; // 24 hours in seconds
+  const url = `https://rtc.live.cloudflare.com/v1/turn/keys/${keyId}/credentials/generate`;
+
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${apiToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ ttl }),
+    });
+
+    if (!response.ok) {
+      const errText = await response.text();
+      console.error(`[TURN] Cloudflare API ${response.status}: ${errText}`);
+      return null;
+    }
+
+    const data = (await response.json()) as { iceServers?: unknown };
+    if (!data.iceServers) {
+      console.error("[TURN] Unexpected response shape:", data);
+      return null;
+    }
+
+    cachedTurnCreds = {
+      iceServers: data.iceServers,
+      expiresAt: Date.now() + ttl * 1000,
+    };
+    console.log(`[TURN] Refreshed Cloudflare credentials (valid for ${ttl}s)`);
+    return cachedTurnCreds;
+  } catch (error) {
+    console.error("[TURN] Failed to fetch Cloudflare credentials:", error);
+    return null;
+  }
+}
+
+const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
   // ── BDP Delta Relay routes (Touch Point 3) ────────────────────────────────
   // Must be checked BEFORE the health-check handler so /bdp/* paths are caught.
   if (handleBDPRelayRequest(req, res)) return;
+
+  // ── TURN credentials endpoint ─────────────────────────────────────────────
+  // Returns fresh short-lived Cloudflare TURN credentials. Client fetches this
+  // on startup and uses the returned iceServers in RTCPeerConnection.
+  if (req.url === "/turn-credentials") {
+    // CORS preflight
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type",
+        "Access-Control-Max-Age": "86400",
+      });
+      res.end();
+      return;
+    }
+
+    const creds = await fetchCloudflareTurnCreds();
+    if (!creds) {
+      res.writeHead(503, {
+        "Content-Type": "application/json",
+        "Access-Control-Allow-Origin": "*",
+      });
+      res.end(JSON.stringify({ error: "TURN credentials unavailable" }));
+      return;
+    }
+
+    res.writeHead(200, {
+      "Content-Type": "application/json",
+      "Access-Control-Allow-Origin": "*",
+      // Cache on the browser for 1 hour; server also caches
+      "Cache-Control": "public, max-age=3600",
+    });
+    res.end(JSON.stringify({ iceServers: creds.iceServers }));
+    return;
+  }
 
   // ── Health check endpoint ─────────────────────────────────────────────────
   if (req.url === "/" || req.url === "/health") {

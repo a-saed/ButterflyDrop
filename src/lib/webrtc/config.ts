@@ -1,12 +1,13 @@
 import type { WebRTCConfig } from "@/types/webrtc";
+import { SIGNALING_URL } from "@/lib/signalingConfig";
 
 /**
  * WebRTC peer connection configuration.
  *
  * Ice server strategy:
- *  - Multiple Google STUN endpoints (different anycast IPs) for redundancy
- *  - Cloudflare STUN for diversity (separate network path)
- *  - Metered open-relay STUN as an additional fallback
+ *  - Cloudflare TURN (fetched from signaling server) — primary, battle-tested
+ *  - ExpressTURN (from env vars) — fallback if Cloudflare is unreachable
+ *  - Google / Cloudflare STUN — for direct candidates on LAN
  *
  * iceCandidatePoolSize: pre-gathers candidates before negotiation starts so
  * the first offer/answer round-trip can include candidates immediately,
@@ -19,7 +20,7 @@ import type { WebRTCConfig } from "@/types/webrtc";
  * the number of ports that need to be opened through the NAT.
  */
 // Optional TURN server from environment (set VITE_TURN_SERVER, VITE_TURN_USERNAME,
-// VITE_TURN_CREDENTIAL in Vercel / .env.local for a production-grade relay).
+// VITE_TURN_CREDENTIAL in Vercel / .env.local for a fallback TURN relay).
 const envTurnServers: RTCIceServer[] = (() => {
   const url = import.meta.env.VITE_TURN_SERVER as string | undefined;
   const username = import.meta.env.VITE_TURN_USERNAME as string | undefined;
@@ -27,6 +28,50 @@ const envTurnServers: RTCIceServer[] = (() => {
   if (url && username && credential) return [{ urls: url, username, credential }];
   return [];
 })();
+
+/**
+ * Cloudflare TURN credentials fetched from the signaling server.
+ * Cached in-memory for the session; refreshed on next page load.
+ */
+let cloudflareTurnServers: RTCIceServer[] = [];
+let cloudflareFetchPromise: Promise<RTCIceServer[]> | null = null;
+
+async function fetchCloudflareTurnServers(): Promise<RTCIceServer[]> {
+  // Reuse in-flight request if one is already pending
+  if (cloudflareFetchPromise) return cloudflareFetchPromise;
+  if (cloudflareTurnServers.length > 0) return cloudflareTurnServers;
+
+  // Convert WebSocket URL to HTTP(S) for the fetch
+  const httpUrl = SIGNALING_URL.replace(/^ws/, "http");
+
+  cloudflareFetchPromise = (async () => {
+    try {
+      const response = await fetch(`${httpUrl}/turn-credentials`);
+      if (!response.ok) {
+        console.warn(`[TURN] Cloudflare fetch failed: ${response.status}`);
+        return [];
+      }
+      const data = (await response.json()) as { iceServers?: RTCIceServer | RTCIceServer[] };
+      if (!data.iceServers) return [];
+      // Cloudflare returns a single object; normalize to array
+      const servers = Array.isArray(data.iceServers) ? data.iceServers : [data.iceServers];
+      cloudflareTurnServers = servers;
+      console.log(`[TURN] Loaded ${servers.length} Cloudflare TURN server(s)`);
+      return servers;
+    } catch (error) {
+      console.warn("[TURN] Cloudflare fetch error:", error);
+      return [];
+    } finally {
+      cloudflareFetchPromise = null;
+    }
+  })();
+
+  return cloudflareFetchPromise;
+}
+
+// Kick off the fetch immediately so credentials are ready before any
+// RTCPeerConnection is created (initial React mount takes >1s typically).
+void fetchCloudflareTurnServers();
 
 // Open Relay Project — Metered's public free TURN relay (no signup required).
 // Credentials are intentionally public; usage is rate-limited per their fair-use policy.
@@ -51,8 +96,13 @@ const openRelayServers: RTCIceServer[] = [
   },
 ];
 
-export const defaultWebRTCConfig: WebRTCConfig = {
-  iceServers: [
+/**
+ * Build the iceServers list, preferring Cloudflare TURN when available.
+ * Order: Cloudflare TURN (primary) → ExpressTURN env (fallback) → Open Relay →
+ * then STUN for direct candidates.
+ */
+function buildIceServers(): RTCIceServer[] {
+  const servers: RTCIceServer[] = [
     // Google STUN — two separate anycast clusters for redundancy
     {
       urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"],
@@ -62,9 +112,28 @@ export const defaultWebRTCConfig: WebRTCConfig = {
     },
     // Cloudflare STUN — different network path, good global coverage
     { urls: "stun:stun.cloudflare.com:3478" },
-    // TURN relay — custom from env vars if configured, otherwise Open Relay Project
-    ...(envTurnServers.length > 0 ? envTurnServers : openRelayServers),
-  ],
+  ];
+
+  // Prefer Cloudflare TURN (loaded asynchronously, may be empty on first call)
+  if (cloudflareTurnServers.length > 0) {
+    servers.push(...cloudflareTurnServers);
+  }
+
+  // Fallback: ExpressTURN from env vars
+  if (envTurnServers.length > 0) {
+    servers.push(...envTurnServers);
+  }
+
+  // Last-ditch fallback: Open Relay Project (unreliable but free)
+  if (cloudflareTurnServers.length === 0 && envTurnServers.length === 0) {
+    servers.push(...openRelayServers);
+  }
+
+  return servers;
+}
+
+export const defaultWebRTCConfig: WebRTCConfig = {
+  iceServers: buildIceServers(),
 };
 
 /**
@@ -99,9 +168,14 @@ export const rtcConfiguration: RTCConfiguration = {
 export function createPeerConnection(
   override?: Partial<RTCConfiguration>,
 ): RTCPeerConnection {
-  return new RTCPeerConnection(
-    override ? { ...rtcConfiguration, ...override } : rtcConfiguration,
-  );
+  // Rebuild iceServers on each call so we pick up Cloudflare TURN creds as
+  // soon as they finish loading from /turn-credentials (async on page load).
+  const config: RTCConfiguration = {
+    ...rtcConfiguration,
+    iceServers: buildIceServers(),
+    ...(override ?? {}),
+  };
+  return new RTCPeerConnection(config);
 }
 
 /**
