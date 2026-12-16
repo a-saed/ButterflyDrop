@@ -568,7 +568,7 @@ async function fetchCloudflareTurnCreds(): Promise<CachedTurnCreds | null> {
   }
 
   const ttl = 86400; // 24 hours in seconds
-  const url = `https://rtc.live.cloudflare.com/v1/turn/keys/${keyId}/credentials/generate`;
+  const url = `https://rtc.live.cloudflare.com/v1/turn/keys/${keyId}/credentials/generate-ice-servers`;
 
   try {
     const response = await fetch(url, {
