@@ -22,6 +22,14 @@ import { ConnectionStatus } from "@/components/connection/ConnectionStatus";
 import { ConnectionHelpCard } from "@/components/connection/ConnectionHelpCard";
 import { ClipboardPastePreview } from "@/components/transfer/ClipboardPastePreview";
 import { ClipboardSendButton } from "@/components/transfer/ClipboardSendButton";
+import { ChatPanel } from "@/components/transfer/ChatPanel";
+import { ChatToggleButton } from "@/components/transfer/ChatToggleButton";
+import {
+  CHAT_MESSAGE_TYPE,
+  makeChatId,
+  type ChatLogEntry,
+  type ChatMessage,
+} from "@/lib/chatMessage";
 import {
   CLIPBOARD_MESSAGE_TYPE,
   MAX_CLIPBOARD_TEXT_BYTES,
@@ -124,6 +132,7 @@ function AppContent() {
     cleanupPeer,
     registerBDPHandler,
     registerClipboardHandler,
+    registerChatHandler,
     formatBytes,
   } = useFileTransfer();
 
@@ -264,6 +273,80 @@ function AppContent() {
       });
     });
   }, [registerClipboardHandler]);
+
+  // ── Chat ────────────────────────────────────────────────────────────────
+  // All messages (sent and received) live in a single log so the panel can
+  // render in order. The log is intentionally in-memory only; closing the
+  // tab clears it. If we ever want persistence, swap this for localStorage
+  // keyed by session id.
+  const [chatLog, setChatLog] = useState<ChatLogEntry[]>([]);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const chatOpenRef = useRef(false);
+  useEffect(() => {
+    chatOpenRef.current = chatOpen;
+  }, [chatOpen]);
+
+  // Reset unread count when opening — done on the click itself so it doesn't
+  // trip the "setState in effect" lint, and runs exactly once per open.
+  const openChat = useCallback(() => {
+    setChatOpen(true);
+    setUnreadCount(0);
+  }, []);
+
+  useEffect(() => {
+    return registerChatHandler((peerId, message) => {
+      setChatLog((prev) => {
+        // Defensive dedupe — if the sender somehow resent the same message id
+        // (reconnect retry), don't show it twice.
+        if (prev.some((e) => e.message.id === message.id)) return prev;
+        return [...prev, { message, direction: "received", peerId }];
+      });
+      playFileReceivedRef.current();
+      if (!chatOpenRef.current) {
+        setUnreadCount((c) => Math.min(c + 1, 99));
+      }
+    });
+  }, [registerChatHandler]);
+
+  const handleChatSend = useCallback(
+    (text: string) => {
+      const message: ChatMessage = {
+        type: CHAT_MESSAGE_TYPE,
+        id: makeChatId(),
+        content: text,
+        senderName: getDeviceName(),
+        timestamp: Date.now(),
+      };
+
+      // Broadcast to every ready peer — this is a group session.
+      const payload = JSON.stringify(message);
+      let delivered = 0;
+      for (const peer of peers) {
+        if (!readyPeers.includes(peer.id)) continue;
+        const dc = getDataChannelForPeer(peer.id);
+        if (dc && dc.readyState === "open") {
+          try {
+            dc.send(payload);
+            delivered++;
+          } catch (err) {
+            console.error(`Chat send to ${peer.id} failed:`, err);
+          }
+        }
+      }
+
+      if (delivered === 0) {
+        toast.error("No peers reachable", { duration: 2_500 });
+        return;
+      }
+
+      setChatLog((prev) => [
+        ...prev,
+        { message, direction: "sent", peerId: null },
+      ]);
+    },
+    [peers, readyPeers, getDataChannelForPeer],
+  );
 
   // ── Clipboard SEND: capture Cmd/Ctrl+V on the page ────────────────────────
   // Skip paste events that originate from form fields so the user can still
@@ -816,6 +899,12 @@ function AppContent() {
               {shareableUrl && <ShareLink url={shareableUrl} compact />}
               <QRScanner onScanSuccess={handleQRScanSuccess} />
               {clipboardTargetPeers.length > 0 && (
+                <ChatToggleButton
+                  onClick={openChat}
+                  unreadCount={unreadCount}
+                />
+              )}
+              {clipboardTargetPeers.length > 0 && (
                 <ClipboardSendButton
                   canSend
                   onClipboardText={(text) => {
@@ -1160,6 +1249,16 @@ function AppContent() {
           return pair;
         }}
       />
+
+      {/* Chat panel — slides in from the side */}
+      {chatOpen && (
+        <ChatPanel
+          log={chatLog}
+          canSend={clipboardTargetPeers.length > 0}
+          onSend={handleChatSend}
+          onClose={() => setChatOpen(false)}
+        />
+      )}
 
       {/* Clipboard send preview — appears when user pastes while BDP focused */}
       {pendingClipboard && clipboardTargetPeers.length > 0 && (

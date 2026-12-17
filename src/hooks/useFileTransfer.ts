@@ -20,6 +20,11 @@ import {
   isClipboardMessage,
   type ClipboardMessage,
 } from "@/lib/clipboardMessage";
+import {
+  CHAT_MESSAGE_TYPE,
+  isChatMessage,
+  type ChatMessage,
+} from "@/lib/chatMessage";
 
 // Transfer message types with ACK support for resilience
 interface TransferMessage {
@@ -158,6 +163,18 @@ export function useFileTransfer() {
    */
   const pendingClipboardMessagesRef = useRef<
     Array<{ peerId: string; message: ClipboardMessage }>
+  >([]);
+
+  /**
+   * Same queue+handler pattern for chat. Chat messages are more frequent than
+   * clipboard sends, so the "silent drop" risk is higher — the queue is
+   * especially important here.
+   */
+  const chatHandlerRef = useRef<
+    ((peerId: string, message: ChatMessage) => void) | null
+  >(null);
+  const pendingChatMessagesRef = useRef<
+    Array<{ peerId: string; message: ChatMessage }>
   >([]);
 
   const receivedFilesBackupRef = useRef<ReceivedFile[]>([]);
@@ -394,6 +411,26 @@ export function useFileTransfer() {
                 `📋 Queuing clipboard message from ${peerId} (no handler yet)`,
               );
               pendingClipboardMessagesRef.current.push({ peerId, message });
+            }
+            return;
+          }
+
+          // ── Chat message ────────────────────────────────────────────────
+          // Same queue-then-flush pattern as clipboard. Handler is owned by
+          // App.tsx (or wherever the chat panel lives) so UI state (log,
+          // unread badge, sound) stays in the view layer.
+          if ((message.type as string) === CHAT_MESSAGE_TYPE) {
+            if (!isChatMessage(message)) {
+              console.warn(`Ignored malformed chat message from ${peerId}`);
+              return;
+            }
+            if (chatHandlerRef.current) {
+              chatHandlerRef.current(peerId, message);
+            } else {
+              console.log(
+                `💬 Queuing chat message from ${peerId} (no handler yet)`,
+              );
+              pendingChatMessagesRef.current.push({ peerId, message });
             }
             return;
           }
@@ -1073,6 +1110,38 @@ export function useFileTransfer() {
   );
 
   /**
+   * Register a handler for incoming chat messages. Same queue-flush +
+   * idempotent-unregister semantics as registerClipboardHandler.
+   */
+  const registerChatHandler = useCallback(
+    (
+      handler: (peerId: string, message: ChatMessage) => void,
+    ): (() => void) => {
+      chatHandlerRef.current = handler;
+
+      const queue = pendingChatMessagesRef.current;
+      if (queue.length > 0) {
+        pendingChatMessagesRef.current = [];
+        console.log(`💬 Flushing ${queue.length} buffered chat message(s)`);
+        for (const { peerId, message } of queue) {
+          try {
+            handler(peerId, message);
+          } catch (err) {
+            console.error("Chat handler threw on flush:", err);
+          }
+        }
+      }
+
+      return () => {
+        if (chatHandlerRef.current === handler) {
+          chatHandlerRef.current = null;
+        }
+      };
+    },
+    [],
+  );
+
+  /**
    * Register a handler for sync control messages (sync-manifest, sync-ack, sync-done)
    * arriving on the data channel for a given peer.
    * Returns an unregister function — call it in a cleanup effect.
@@ -1102,6 +1171,7 @@ export function useFileTransfer() {
     registerSyncHandler,
     registerBDPHandler,
     registerClipboardHandler,
+    registerChatHandler,
     formatBytes,
   };
 }
