@@ -224,10 +224,19 @@ function AppContent() {
   );
 
   // ── Clipboard RECEIVE: toast with Copy button ─────────────────────────────
+  // Kept in a ref so the useEffect that registers the handler can depend on
+  // the stable registerClipboardHandler alone — any re-run would open a window
+  // where messages arriving between cleanup and re-register get dropped.
+  // useFileTransfer also queues orphan messages as a belt-and-suspenders fix.
+  const playFileReceivedRef = useRef(playFileReceived);
+  useEffect(() => {
+    playFileReceivedRef.current = playFileReceived;
+  }, [playFileReceived]);
+
   useEffect(() => {
     return registerClipboardHandler((_peerId, message) => {
       const preview = previewClipboardText(message.content, 80);
-      playFileReceived();
+      playFileReceivedRef.current();
       toast(`📋 Clipboard from ${message.senderName}`, {
         description: preview,
         duration: 15_000,
@@ -254,7 +263,7 @@ function AppContent() {
         },
       });
     });
-  }, [registerClipboardHandler, playFileReceived]);
+  }, [registerClipboardHandler]);
 
   // ── Clipboard SEND: capture Cmd/Ctrl+V on the page ────────────────────────
   // Skip paste events that originate from form fields so the user can still

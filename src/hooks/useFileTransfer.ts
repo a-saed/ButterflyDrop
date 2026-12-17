@@ -149,6 +149,17 @@ export function useFileTransfer() {
     ((peerId: string, message: ClipboardMessage) => void) | null
   >(null);
 
+  /**
+   * Buffer for clipboard messages that arrive before App.tsx registers a
+   * handler, or during the brief window between effect-cleanup and
+   * re-registration. Without this queue a message that lands on the wire in
+   * that window is silently dropped — the cause of the "sent but never
+   * arrived" flake users saw. The queue flushes as soon as a handler attaches.
+   */
+  const pendingClipboardMessagesRef = useRef<
+    Array<{ peerId: string; message: ClipboardMessage }>
+  >([]);
+
   const receivedFilesBackupRef = useRef<ReceivedFile[]>([]);
 
   // Sending state with ACK tracking for resume capability
@@ -367,12 +378,22 @@ export function useFileTransfer() {
 
           // ── Clipboard message ───────────────────────────────────────────
           // Cross-device clipboard. Dispatched to App.tsx via registerClipboard
-          // Handler so the UI layer owns the toast + "Copy" affordance.
+          // Handler so the UI layer owns the toast + "Copy" affordance. If
+          // the handler isn't attached yet (React effect race, cold load with
+          // deep-link peer, etc.), queue the message so flush-on-register
+          // delivers it instead of dropping it.
           if ((message.type as string) === CLIPBOARD_MESSAGE_TYPE) {
-            if (isClipboardMessage(message)) {
-              clipboardHandlerRef.current?.(peerId, message);
-            } else {
+            if (!isClipboardMessage(message)) {
               console.warn(`Ignored malformed clipboard message from ${peerId}`);
+              return;
+            }
+            if (clipboardHandlerRef.current) {
+              clipboardHandlerRef.current(peerId, message);
+            } else {
+              console.log(
+                `📋 Queuing clipboard message from ${peerId} (no handler yet)`,
+              );
+              pendingClipboardMessagesRef.current.push({ peerId, message });
             }
             return;
           }
@@ -1008,14 +1029,44 @@ export function useFileTransfer() {
    * Register a handler for incoming clipboard messages. The handler receives
    * the sender's peerId and the parsed ClipboardMessage. Called once from
    * App.tsx; returns an unregister function.
+   *
+   * On register: drains any messages that arrived while no handler was
+   * attached (or during a React effect-cleanup gap) so the "1 in 20 silent
+   * drop" case is caught here instead of being lost on the floor.
+   *
+   * The unregister guards against overwriting a newer handler — if a
+   * replacement registered while this one was still live, the stale cleanup
+   * leaves the ref alone. That closes the tiny window where React's
+   * cleanup-then-re-run order would otherwise null the ref before the new
+   * handler installs.
    */
   const registerClipboardHandler = useCallback(
     (
       handler: (peerId: string, message: ClipboardMessage) => void,
     ): (() => void) => {
       clipboardHandlerRef.current = handler;
+
+      // Flush any messages queued while no handler was attached.
+      const queue = pendingClipboardMessagesRef.current;
+      if (queue.length > 0) {
+        pendingClipboardMessagesRef.current = [];
+        console.log(`📋 Flushing ${queue.length} buffered clipboard message(s)`);
+        for (const { peerId, message } of queue) {
+          try {
+            handler(peerId, message);
+          } catch (err) {
+            console.error("Clipboard handler threw on flush:", err);
+          }
+        }
+      }
+
       return () => {
-        clipboardHandlerRef.current = null;
+        // Only null the ref if this handler is still the active one. A
+        // concurrent registration (React StrictMode double-invoke, effect
+        // dep change) that already replaced it shouldn't be wiped out.
+        if (clipboardHandlerRef.current === handler) {
+          clipboardHandlerRef.current = null;
+        }
       };
     },
     [],
