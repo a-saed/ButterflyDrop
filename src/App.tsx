@@ -21,6 +21,11 @@ import { ThemeToggle } from "@/components/layout/ThemeToggle";
 import { ConnectionStatus } from "@/components/connection/ConnectionStatus";
 import { ConnectionHelpCard } from "@/components/connection/ConnectionHelpCard";
 import { createShareableUrl } from "@/lib/sessionUtils";
+import {
+  consumeSharedPayload,
+  hasPendingShare,
+  clearShareMarker,
+} from "@/lib/shareTarget";
 import { Toaster } from "@/components/ui/sonner";
 import { toast } from "sonner";
 import {
@@ -145,6 +150,48 @@ function AppContent() {
       window.location.search.replace(/[?&]bdp=[^&]*/g, "").replace(/^&/, "?") +
       window.location.hash;
     window.history.replaceState(null, "", clean || window.location.pathname);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── Share Target API intake ───────────────────────────────────────────────
+  // When the OS share sheet sends files to Butterfly Drop, the service worker
+  // (src/sw.ts) stashes them in IndexedDB and redirects to /?share=1. Here we
+  // pick them up on mount, add them to selectedFiles, and clear the marker so
+  // a refresh doesn't duplicate them.
+  useEffect(() => {
+    if (!hasPendingShare()) return;
+    (async () => {
+      const payload = await consumeSharedPayload();
+      clearShareMarker();
+      if (!payload) return;
+
+      // Jump to the Send tab so the shared files are visible
+      setActiveTab("send");
+
+      const extraFromText: File[] = [];
+      // Text or URL shares arrive as strings — wrap them as .txt attachments
+      // so they can travel through the same file-transfer path.
+      if (payload.text || payload.url) {
+        const body = [payload.title, payload.text, payload.url]
+          .filter(Boolean)
+          .join("\n\n");
+        extraFromText.push(
+          new File([body], "shared.txt", { type: "text/plain" }),
+        );
+      }
+
+      const all = [...payload.files, ...extraFromText];
+      if (all.length === 0) return;
+
+      setSelectedFiles((prev) => [...prev, ...all]);
+      toast.success(
+        `${all.length} shared file${all.length > 1 ? "s" : ""} ready`,
+        {
+          icon: "📥",
+          description: "Pick a device to send to",
+          duration: 4000,
+        },
+      );
+    })();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Register BDP frame handler

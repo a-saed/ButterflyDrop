@@ -10,29 +10,16 @@ export default defineConfig({
     react(),
     tailwindcss(),
     VitePWA({
+      // injectManifest strategy lets us ship a custom service worker (src/sw.ts)
+      // that handles POST /share — the Share Target API requires intercepting
+      // the incoming form POST in the SW because static hosts can't receive it.
+      strategies: "injectManifest",
+      srcDir: "src",
+      filename: "sw.ts",
       registerType: "autoUpdate",
       includeAssets: ["favicon.svg"],
-      workbox: {
+      injectManifest: {
         globPatterns: ["**/*.{js,css,html,ico,png,svg,woff,woff2}"],
-        runtimeCaching: [
-          {
-            urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
-            handler: "CacheFirst",
-            options: {
-              cacheName: "google-fonts-cache",
-              expiration: {
-                maxEntries: 10,
-                maxAgeSeconds: 60 * 60 * 24 * 365, // 1 year
-              },
-              cacheableResponse: {
-                statuses: [0, 200],
-              },
-            },
-          },
-        ],
-        // Enable offline support
-        navigateFallback: "/index.html",
-        navigateFallbackDenylist: [/^\/api/],
       },
       manifest: {
         name: "Butterfly Drop",
@@ -44,6 +31,28 @@ export default defineConfig({
         orientation: "any",
         scope: "/",
         start_url: "/",
+        // ── Share Target API ────────────────────────────────────────────────
+        // Lets the installed PWA appear in the OS share sheet (iOS/Android).
+        // When the user shares files to Butterfly Drop, the browser POSTs them
+        // to /share — intercepted by our service worker, stashed in IndexedDB,
+        // then App.tsx picks them up on load via /?share=1.
+        share_target: {
+          action: "/share",
+          method: "POST",
+          enctype: "multipart/form-data",
+          params: {
+            title: "title",
+            text: "text",
+            url: "url",
+            files: [
+              {
+                name: "files",
+                // Accept any file type — BDP sends raw bytes regardless
+                accept: ["*/*"],
+              },
+            ],
+          },
+        },
         icons: [
           {
             src: "favicon.svg",
