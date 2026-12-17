@@ -69,7 +69,14 @@ export function ReceivedFilesPanel({
   // Which file (if any) is currently open in the full-screen preview overlay.
   const [previewFile, setPreviewFile] = useState<ReceivedFile | null>(null);
   // ── Receiving in progress ──────────────────────────────────────────────────
-  if (isReceiving && receiveProgress) {
+  // Renders as soon as metadata arrives (isReceiving=true), even if the first
+  // chunk hasn't landed yet — closes the UX hole where a transfer with a stall
+  // between metadata and chunks left the receiver with zero indication that
+  // anything was incoming.
+  if (isReceiving && incomingTransfer) {
+    const totalBytes =
+      receiveProgress?.totalBytes ??
+      incomingTransfer.files.reduce((sum, f) => sum + f.size, 0);
     return (
       <Card className="fixed bottom-6 right-6 p-4 w-96 shadow-2xl border-primary/50 bg-background/95 backdrop-blur-sm z-50 animate-in slide-in-from-right-5">
         <div className="space-y-4">
@@ -78,7 +85,7 @@ export function ReceivedFilesPanel({
               <FileDown className="h-5 w-5 text-blue-500 animate-bounce" />
             </div>
             <div className="flex-1 min-w-0">
-              {incomingTransfer?.folderName && (
+              {incomingTransfer.folderName && (
                 <div className="flex items-center gap-1 mb-0.5">
                   <FolderSync className="h-3 w-3 text-primary" />
                   <span className="text-xs font-semibold text-primary truncate">
@@ -87,18 +94,24 @@ export function ReceivedFilesPanel({
                 </div>
               )}
               <p className="text-sm font-medium">
-                {incomingTransfer?.folderName ? "Folder sync" : "Receiving"}{" "}
-                from {incomingTransfer?.peerName || "peer"}
+                {incomingTransfer.folderName ? "Folder sync" : "Receiving"}{" "}
+                from {incomingTransfer.peerName || "peer"}
               </p>
               <p className="text-xs text-muted-foreground">
-                {incomingTransfer?.files.length || 0} file
-                {(incomingTransfer?.files.length || 0) > 1 ? "s" : ""}
+                {incomingTransfer.files.length} file
+                {incomingTransfer.files.length > 1 ? "s" : ""}
                 {" · "}
-                {formatBytes(receiveProgress.totalBytes)}
+                {formatBytes(totalBytes)}
               </p>
             </div>
           </div>
-          <ButterflyProgress progress={receiveProgress} />
+          {receiveProgress ? (
+            <ButterflyProgress progress={receiveProgress} />
+          ) : (
+            <p className="text-xs text-muted-foreground text-center animate-pulse">
+              Waiting for first chunk…
+            </p>
+          )}
         </div>
       </Card>
     );

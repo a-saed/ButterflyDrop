@@ -590,6 +590,7 @@ function AppContent() {
   const prevReceiveErrorRef = useRef<string | null>(null);
   const prevSendCompleteRef = useRef(false);
   const prevReceiveCompleteRef = useRef(false);
+  const prevIncomingTransferIdRef = useRef<string | null>(null);
 
   const shareableUrl = session.session
     ? createShareableUrl(session.session.id)
@@ -700,6 +701,29 @@ function AppContent() {
     }
     if (!sendComplete) prevSendCompleteRef.current = false;
   }, [sendComplete, sendCompletePeerName, playSuccess]);
+
+  // ── Receive START toast ───────────────────────────────────────────────────
+  // Fires the moment metadata arrives, independent of whether any chunks
+  // have been processed yet. This closes the UX hole where a transfer with
+  // a stall between metadata and the first chunk would leave the receiver
+  // with zero indication that anything was incoming.
+  useEffect(() => {
+    if (!incomingTransfer) {
+      prevIncomingTransferIdRef.current = null;
+      return;
+    }
+    // Use peerId + timestamp as a cheap "transfer id" so a second transfer
+    // from the same peer triggers a fresh toast.
+    const transferId = `${incomingTransfer.peerId}:${incomingTransfer.timestamp}`;
+    if (prevIncomingTransferIdRef.current === transferId) return;
+    prevIncomingTransferIdRef.current = transferId;
+    playFileReceivedRef.current();
+    const count = incomingTransfer.files.length;
+    toast(`📥 Incoming from ${incomingTransfer.peerName}`, {
+      description: `${count} file${count > 1 ? "s" : ""} on the way…`,
+      duration: 4_000,
+    });
+  }, [incomingTransfer]);
 
   // ── Receive complete toast ────────────────────────────────────────────────
   useEffect(() => {
