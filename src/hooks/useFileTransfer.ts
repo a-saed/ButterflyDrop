@@ -15,6 +15,11 @@ import {
   ChannelClosedError,
   DrainStalledError,
 } from "@/lib/webrtc/waitForBufferDrain";
+import {
+  CLIPBOARD_MESSAGE_TYPE,
+  isClipboardMessage,
+  type ClipboardMessage,
+} from "@/lib/clipboardMessage";
 
 // Transfer message types with ACK support for resilience
 interface TransferMessage {
@@ -134,6 +139,14 @@ export function useFileTransfer() {
    */
   const bdpHandlerRef = useRef<
     ((peerId: string, raw: string | ArrayBuffer) => boolean) | null
+  >(null);
+
+  /**
+   * Handler for incoming clipboard messages. Set once by App.tsx via
+   * registerClipboardHandler() so the toast is defined in the UI layer.
+   */
+  const clipboardHandlerRef = useRef<
+    ((peerId: string, message: ClipboardMessage) => void) | null
   >(null);
 
   const receivedFilesBackupRef = useRef<ReceivedFile[]>([]);
@@ -348,6 +361,18 @@ export function useFileTransfer() {
               console.log(
                 `✅ Sender received ACK up to chunk ${message.ackedUpTo}/${sendingRef.current.totalChunks - 1}`,
               );
+            }
+            return;
+          }
+
+          // ── Clipboard message ───────────────────────────────────────────
+          // Cross-device clipboard. Dispatched to App.tsx via registerClipboard
+          // Handler so the UI layer owns the toast + "Copy" affordance.
+          if ((message.type as string) === CLIPBOARD_MESSAGE_TYPE) {
+            if (isClipboardMessage(message)) {
+              clipboardHandlerRef.current?.(peerId, message);
+            } else {
+              console.warn(`Ignored malformed clipboard message from ${peerId}`);
             }
             return;
           }
@@ -980,6 +1005,23 @@ export function useFileTransfer() {
   );
 
   /**
+   * Register a handler for incoming clipboard messages. The handler receives
+   * the sender's peerId and the parsed ClipboardMessage. Called once from
+   * App.tsx; returns an unregister function.
+   */
+  const registerClipboardHandler = useCallback(
+    (
+      handler: (peerId: string, message: ClipboardMessage) => void,
+    ): (() => void) => {
+      clipboardHandlerRef.current = handler;
+      return () => {
+        clipboardHandlerRef.current = null;
+      };
+    },
+    [],
+  );
+
+  /**
    * Register a handler for sync control messages (sync-manifest, sync-ack, sync-done)
    * arriving on the data channel for a given peer.
    * Returns an unregister function — call it in a cleanup effect.
@@ -1008,6 +1050,7 @@ export function useFileTransfer() {
     cleanupPeer,
     registerSyncHandler,
     registerBDPHandler,
+    registerClipboardHandler,
     formatBytes,
   };
 }

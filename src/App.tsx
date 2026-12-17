@@ -20,6 +20,14 @@ import { QRScanner } from "@/components/connection/QRScanner";
 import { ThemeToggle } from "@/components/layout/ThemeToggle";
 import { ConnectionStatus } from "@/components/connection/ConnectionStatus";
 import { ConnectionHelpCard } from "@/components/connection/ConnectionHelpCard";
+import { ClipboardPastePreview } from "@/components/transfer/ClipboardPastePreview";
+import {
+  CLIPBOARD_MESSAGE_TYPE,
+  MAX_CLIPBOARD_TEXT_BYTES,
+  previewClipboardText,
+  type ClipboardMessage,
+} from "@/lib/clipboardMessage";
+import { getDeviceName } from "@/lib/deviceUtils";
 import { createShareableUrl } from "@/lib/sessionUtils";
 import {
   consumeSharedPayload,
@@ -112,6 +120,7 @@ function AppContent() {
     resetSendState,
     cleanupPeer,
     registerBDPHandler,
+    registerClipboardHandler,
     formatBytes,
   } = useFileTransfer();
 
@@ -121,6 +130,17 @@ function AppContent() {
   );
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [selectedPeerId, setSelectedPeerId] = useState<string | undefined>();
+
+  // ── Clipboard send state ──────────────────────────────────────────────────
+  // When the user pastes text while BDP is focused (and not inside an input),
+  // we capture it here (together with the default-target snapshot) and render
+  // the preview floater. lastClipboardPeerRef remembers the most recent
+  // destination across pastes so the picker defaults sensibly.
+  const [pendingClipboard, setPendingClipboard] = useState<{
+    text: string;
+    defaultPeerId?: string;
+  } | null>(null);
+  const lastClipboardPeerRef = useRef<string | null>(null);
 
   // ── BDP state ─────────────────────────────────────────────────────────────
   const bdp = useBDP({ getDataChannelForPeer, readyPeers });
@@ -198,6 +218,131 @@ function AppContent() {
   useEffect(
     () => registerBDPHandler(bdp.handleFrame),
     [registerBDPHandler, bdp.handleFrame],
+  );
+
+  // ── Clipboard RECEIVE: toast with Copy button ─────────────────────────────
+  useEffect(() => {
+    return registerClipboardHandler((_peerId, message) => {
+      const preview = previewClipboardText(message.content, 80);
+      playFileReceived();
+      toast(`📋 Clipboard from ${message.senderName}`, {
+        description: preview,
+        duration: 15_000,
+        action: {
+          label: "Copy",
+          onClick: () => {
+            // writeText needs a user gesture — the toast action click qualifies.
+            navigator.clipboard
+              .writeText(message.content)
+              .then(() => {
+                toast.success("Copied to clipboard", {
+                  icon: "✅",
+                  duration: 2_000,
+                });
+              })
+              .catch((err) => {
+                console.error("Clipboard write failed:", err);
+                toast.error("Couldn't copy", {
+                  description: "Browser blocked clipboard write",
+                  duration: 3_000,
+                });
+              });
+          },
+        },
+      });
+    });
+  }, [registerClipboardHandler, playFileReceived]);
+
+  // ── Clipboard SEND: capture Cmd/Ctrl+V on the page ────────────────────────
+  // Skip paste events that originate from form fields so the user can still
+  // paste into text inputs (QR scanner input, future chat, etc.) normally.
+  useEffect(() => {
+    const isEditable = (el: EventTarget | null): boolean => {
+      if (!(el instanceof HTMLElement)) return false;
+      if (el.isContentEditable) return true;
+      const tag = el.tagName.toLowerCase();
+      return tag === "input" || tag === "textarea" || tag === "select";
+    };
+
+    const onPaste = (event: ClipboardEvent) => {
+      if (isEditable(event.target)) return;
+
+      // No peers = nothing to send to; let the paste through to the browser.
+      if (readyPeers.length === 0) return;
+
+      const text = event.clipboardData?.getData("text/plain") ?? "";
+      if (!text) return;
+
+      // Guard against pasting enormous blobs through the data channel.
+      if (new Blob([text]).size > MAX_CLIPBOARD_TEXT_BYTES) {
+        toast.error("Clipboard too large", {
+          description: "Send it as a file instead",
+          icon: "⚠️",
+          duration: 3_000,
+        });
+        return;
+      }
+
+      event.preventDefault();
+      setPendingClipboard({
+        text,
+        defaultPeerId:
+          lastClipboardPeerRef.current ?? selectedPeerId ?? undefined,
+      });
+    };
+
+    document.addEventListener("paste", onPaste);
+    return () => document.removeEventListener("paste", onPaste);
+  }, [readyPeers, selectedPeerId]);
+
+  // Compute the peers eligible to receive a clipboard send (open data channel)
+  const clipboardTargetPeers = useMemo(
+    () => peers.filter((p) => readyPeers.includes(p.id)),
+    [peers, readyPeers],
+  );
+
+  const handleClipboardSend = useCallback(
+    (targetPeerId: string) => {
+      const text = pendingClipboard?.text;
+      if (!text) return;
+
+      const dc = getDataChannelForPeer(targetPeerId);
+      if (!dc || dc.readyState !== "open") {
+        toast.error("Connection lost", {
+          description: "Can't reach that device — try again.",
+          icon: "❌",
+        });
+        setPendingClipboard(null);
+        return;
+      }
+
+      const peer = peers.find((p) => p.id === targetPeerId);
+      const message: ClipboardMessage = {
+        type: CLIPBOARD_MESSAGE_TYPE,
+        mime: "text/plain",
+        content: text,
+        senderName: getDeviceName(),
+        timestamp: Date.now(),
+      };
+
+      try {
+        dc.send(JSON.stringify(message));
+        lastClipboardPeerRef.current = targetPeerId;
+        toast.success(`Clipboard sent to ${peer?.name ?? "peer"}`, {
+          icon: "📋",
+          duration: 2_000,
+        });
+      } catch (error) {
+        console.error("Clipboard send failed:", error);
+        toast.error("Send failed", {
+          description: error instanceof Error ? error.message : "Unknown error",
+          icon: "❌",
+        });
+      } finally {
+        setPendingClipboard(null);
+      }
+    },
+    [pendingClipboard, getDataChannelForPeer, peers],
   );
 
   const activeConflictPairId = useMemo<PairId | null>(() => {
@@ -931,6 +1076,17 @@ function AppContent() {
           return pair;
         }}
       />
+
+      {/* Clipboard send preview — appears when user pastes while BDP focused */}
+      {pendingClipboard && clipboardTargetPeers.length > 0 && (
+        <ClipboardPastePreview
+          content={pendingClipboard.text}
+          peers={clipboardTargetPeers}
+          defaultPeerId={pendingClipboard.defaultPeerId}
+          onSend={handleClipboardSend}
+          onCancel={() => setPendingClipboard(null)}
+        />
+      )}
 
       <Toaster />
     </div>
