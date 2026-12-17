@@ -165,13 +165,18 @@ export function ChatPanel({
         className={cn(
           "fixed z-50 flex flex-col",
           "bg-background/98 backdrop-blur-xl border border-border/50 shadow-2xl",
-          // Mobile: full-screen bottom sheet pinned to visual viewport.
-          "left-0 right-0 top-0 rounded-t-2xl animate-in slide-in-from-bottom-4 duration-200",
+          // Mobile: full-width-ish modal with breathing room around all edges
+          // (not bleeding to the screen edge). Rounded all corners.
+          "inset-x-3 top-3 rounded-2xl animate-in slide-in-from-bottom-4 duration-200",
           // Desktop: 420px sidebar, generous breathing room from edges.
-          "sm:top-20 sm:bottom-6 sm:right-6 sm:left-auto sm:w-[420px] sm:!h-auto sm:rounded-2xl sm:slide-in-from-right-4",
+          "sm:top-20 sm:bottom-6 sm:right-6 sm:left-auto sm:inset-x-auto sm:w-[420px] sm:!h-auto sm:rounded-2xl sm:slide-in-from-right-4",
         )}
         style={{
-          height: viewportHeight ? `${viewportHeight}px` : "100dvh",
+          // Mobile: shrink from viewport height by top+bottom insets so it
+          // never bleeds to the edges or overlaps the home indicator.
+          height: viewportHeight
+            ? `calc(${viewportHeight}px - 1.5rem - max(0.75rem, env(safe-area-inset-bottom, 0px)))`
+            : "calc(100dvh - 1.5rem - 0.75rem)",
         }}
       >
         {/* Header — padded for the iOS notch on mobile */}

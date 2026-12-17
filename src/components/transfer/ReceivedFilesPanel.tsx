@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
   FileDown,
   Download,
@@ -14,6 +15,11 @@ import {
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { ButterflyProgress } from "@/components/transfer/ButterflyProgress";
+import {
+  FullPreview,
+  InlinePreview,
+} from "@/components/transfer/FilePreview";
+import { hasPreview } from "@/lib/filePreview";
 import type { ReceivedFile, IncomingTransfer } from "@/hooks/useFileTransfer";
 import type { TransferProgress } from "@/types/transfer";
 
@@ -60,6 +66,8 @@ export function ReceivedFilesPanel({
   onClear,
   formatBytes,
 }: ReceivedFilesPanelProps) {
+  // Which file (if any) is currently open in the full-screen preview overlay.
+  const [previewFile, setPreviewFile] = useState<ReceivedFile | null>(null);
   // ── Receiving in progress ──────────────────────────────────────────────────
   if (isReceiving && receiveProgress) {
     return (
@@ -140,43 +148,54 @@ export function ReceivedFilesPanel({
           </div>
 
           {/* File list */}
-          <div className="space-y-2 max-h-60 overflow-y-auto">
-            {receivedFiles.map((file, index) => (
-              <div
-                key={file.metadata.id || index}
-                className="flex items-center gap-3 p-2 rounded-lg bg-muted/50 hover:bg-muted transition-colors"
-              >
-                <div className="h-8 w-8 rounded bg-background flex items-center justify-center shrink-0">
-                  {getFileIcon(file.metadata.type)}
-                </div>
-                <div className="flex-1 min-w-0">
-                  <p className="text-sm font-medium truncate">
-                    {file.metadata.name}
-                  </p>
-                  <p className="text-xs text-muted-foreground">
-                    {formatBytes(file.totalReceived)} /{" "}
-                    {formatBytes(file.metadata.size)}
-                    {!file.isComplete && file.chunks?.length > 0 && (
-                      <span className="text-yellow-500 ml-1">• partial</span>
-                    )}
-                  </p>
-                </div>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  onClick={() => onDownloadFile(file)}
-                  className="h-8 w-8 shrink-0"
-                  disabled={!file.chunks || file.chunks.length === 0}
-                  title={
-                    file.isComplete
-                      ? "Download"
-                      : `Partial download (${file.chunks?.length || 0} chunks)`
-                  }
+          <div className="space-y-2 max-h-80 overflow-y-auto">
+            {receivedFiles.map((file, index) => {
+              const canPreview =
+                file.isComplete && hasPreview(file.metadata.type);
+              return (
+                <div
+                  key={file.metadata.id || index}
+                  className="flex items-center gap-3 p-2 rounded-lg bg-muted/50 hover:bg-muted transition-colors"
                 >
-                  <Download className="h-4 w-4" />
-                </Button>
-              </div>
-            ))}
+                  {canPreview ? (
+                    <InlinePreview
+                      file={file}
+                      onExpand={() => setPreviewFile(file)}
+                    />
+                  ) : (
+                    <div className="h-14 w-14 rounded-lg bg-background flex items-center justify-center shrink-0 border border-border/40">
+                      {getFileIcon(file.metadata.type)}
+                    </div>
+                  )}
+                  <div className="flex-1 min-w-0">
+                    <p className="text-sm font-medium truncate">
+                      {file.metadata.name}
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      {formatBytes(file.totalReceived)} /{" "}
+                      {formatBytes(file.metadata.size)}
+                      {!file.isComplete && file.chunks?.length > 0 && (
+                        <span className="text-yellow-500 ml-1">• partial</span>
+                      )}
+                    </p>
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    onClick={() => onDownloadFile(file)}
+                    className="h-8 w-8 shrink-0"
+                    disabled={!file.chunks || file.chunks.length === 0}
+                    title={
+                      file.isComplete
+                        ? "Download"
+                        : `Partial download (${file.chunks?.length || 0} chunks)`
+                    }
+                  >
+                    <Download className="h-4 w-4" />
+                  </Button>
+                </div>
+              );
+            })}
           </div>
 
           {/* Actions */}
@@ -193,6 +212,16 @@ export function ReceivedFilesPanel({
             </Button>
           </div>
         </div>
+
+        {/* Full-screen preview overlay */}
+        {previewFile && (
+          <FullPreview
+            file={previewFile}
+            onClose={() => setPreviewFile(null)}
+            onDownload={() => onDownloadFile(previewFile)}
+            formatBytes={formatBytes}
+          />
+        )}
       </Card>
     );
   }
