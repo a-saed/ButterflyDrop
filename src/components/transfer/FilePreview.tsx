@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, useRef } from "react";
+import { createPortal } from "react-dom";
 import { X, Play, Pause, Download, Maximize2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
@@ -191,7 +192,11 @@ export function FullPreview({
 
   if (!url) return null;
 
-  return (
+  // Portal to document.body so the modal escapes any ancestor with a
+  // backdrop-filter / transform / filter (any of which would trap
+  // position:fixed inside their stacking context — e.g. the Received Files
+  // panel's backdrop-blur card). Rendered app-wide, covers the whole viewport.
+  return createPortal(
     <div
       className={cn(
         "fixed inset-0 z-[60] flex items-center justify-center",
@@ -295,6 +300,7 @@ export function FullPreview({
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
