@@ -246,15 +246,14 @@ export function FullPreview({
           </div>
         </div>
 
-        {/* Body — keeps the dialog's rounded corners even when the content
-            bleeds to the edge (image/pdf). min-h-0 so flex children can
-            shrink below their intrinsic size. */}
-        <div className="flex-1 min-h-0 flex items-center justify-center overflow-auto bg-muted/30">
+        {/* Body — padded so the modal frame stays visible around content
+            and nothing bleeds to the dialog edge. */}
+        <div className="flex-1 min-h-0 flex items-center justify-center overflow-auto bg-muted/30 p-4">
           {isPreviewableImage(type) && (
             <img
               src={url}
               alt={file.metadata.name}
-              className="max-w-full max-h-full object-contain"
+              className="max-w-full max-h-full object-contain rounded-lg"
             />
           )}
           {isPreviewableVideo(type) && (
@@ -262,7 +261,8 @@ export function FullPreview({
               src={url}
               controls
               autoPlay
-              className="max-w-full max-h-full bg-black"
+              playsInline
+              className="max-w-full max-h-full rounded-lg bg-black"
             />
           )}
           {isPreviewableAudio(type) && (
