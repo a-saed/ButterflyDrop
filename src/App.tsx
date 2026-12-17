@@ -952,7 +952,11 @@ function AppContent() {
               >
                 <Github className="h-4 w-4" />
               </Button>
-              <ThemeToggle />
+              {/* Theme toggle hidden on mobile — header is dense with chat + */}
+              {/* clipboard icons; OS color scheme handles mobile well enough. */}
+              <div className="hidden sm:flex">
+                <ThemeToggle />
+              </div>
             </div>
           </div>
         </header>

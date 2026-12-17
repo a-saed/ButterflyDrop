@@ -3,6 +3,35 @@ import { X, Send as SendIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { MAX_CHAT_MESSAGE_BYTES, type ChatLogEntry } from "@/lib/chatMessage";
 
+/**
+ * Track the visual viewport height so the mobile panel can shrink when the
+ * on-screen keyboard appears instead of having the composer slide off-screen.
+ * On desktop VisualViewport is stable, so this just returns window.innerHeight.
+ */
+function useVisualViewportHeight(): number {
+  const [height, setHeight] = useState(() =>
+    typeof window === "undefined" ? 0 : window.innerHeight,
+  );
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) {
+      // No VisualViewport API — track innerHeight as a fallback.
+      const onResize = () => setHeight(window.innerHeight);
+      window.addEventListener("resize", onResize);
+      return () => window.removeEventListener("resize", onResize);
+    }
+    const update = () => setHeight(vv.height);
+    update();
+    vv.addEventListener("resize", update);
+    vv.addEventListener("scroll", update);
+    return () => {
+      vv.removeEventListener("resize", update);
+      vv.removeEventListener("scroll", update);
+    };
+  }, []);
+  return height;
+}
+
 interface ChatPanelProps {
   /** Entire chat log for this session. Caller owns ordering + storage. */
   log: ChatLogEntry[];
@@ -25,6 +54,7 @@ export function ChatPanel({ log, canSend, onSend, onClose }: ChatPanelProps) {
   const [draft, setDraft] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const viewportHeight = useVisualViewportHeight();
 
   // Auto-scroll to the newest message whenever the log grows.
   useEffect(() => {
@@ -78,13 +108,26 @@ export function ChatPanel({ log, canSend, onSend, onClose }: ChatPanelProps) {
         className={cn(
           "fixed z-50 flex flex-col",
           "bg-background/98 backdrop-blur-xl border border-border/50 shadow-2xl",
-          // Mobile: bottom sheet. Desktop: right-edge sidebar.
-          "inset-x-0 bottom-0 top-16 rounded-t-2xl animate-in slide-in-from-bottom-4 duration-200",
-          "sm:top-16 sm:bottom-4 sm:right-4 sm:left-auto sm:w-96 sm:rounded-2xl sm:slide-in-from-right-4",
+          // Mobile: anchored to the visual viewport top so the keyboard
+          // pushing the viewport up still leaves the composer visible.
+          // Desktop: right-edge sidebar, unaffected by viewport changes.
+          "left-0 right-0 top-0 rounded-t-2xl animate-in slide-in-from-bottom-4 duration-200",
+          "sm:top-16 sm:bottom-4 sm:right-4 sm:left-auto sm:w-96 sm:!h-auto sm:rounded-2xl sm:slide-in-from-right-4",
         )}
+        style={{
+          // On mobile the panel height tracks the visual viewport, so when
+          // the keyboard opens the whole panel (including the composer)
+          // stays within the visible area. sm:!h-auto overrides this on sm+.
+          height: viewportHeight ? `${viewportHeight}px` : "100dvh",
+        }}
       >
-        {/* Header */}
-        <div className="flex items-center justify-between px-4 py-3 border-b border-border/40 shrink-0">
+        {/* Header — padded for the iOS status bar / notch on mobile */}
+        <div
+          className="flex items-center justify-between px-4 py-3 border-b border-border/40 shrink-0"
+          style={{
+            paddingTop: "max(0.75rem, env(safe-area-inset-top, 0px))",
+          }}
+        >
           <div className="flex items-center gap-2">
             <span className="text-lg">💬</span>
             <h2 className="text-sm font-semibold">Chat</h2>
@@ -92,9 +135,9 @@ export function ChatPanel({ log, canSend, onSend, onClose }: ChatPanelProps) {
           <button
             onClick={onClose}
             aria-label="Close chat"
-            className="h-7 w-7 flex items-center justify-center rounded-md text-muted-foreground hover:text-foreground hover:bg-accent transition-colors"
+            className="h-9 w-9 sm:h-7 sm:w-7 flex items-center justify-center rounded-md text-muted-foreground hover:text-foreground hover:bg-accent transition-colors"
           >
-            <X className="h-4 w-4" />
+            <X className="h-5 w-5 sm:h-4 sm:w-4" />
           </button>
         </div>
 
@@ -119,8 +162,15 @@ export function ChatPanel({ log, canSend, onSend, onClose }: ChatPanelProps) {
           )}
         </div>
 
-        {/* Composer */}
-        <div className="shrink-0 border-t border-border/40 p-2.5">
+        {/* Composer — bottom-anchored. On mobile the parent height tracks
+            the visual viewport so this stays visible above the keyboard;
+            safe-area padding keeps it clear of the home-indicator / iOS bar. */}
+        <div
+          className="shrink-0 border-t border-border/40 p-2.5"
+          style={{
+            paddingBottom: "max(0.625rem, env(safe-area-inset-bottom, 0px))",
+          }}
+        >
           {overLimit && (
             <p className="text-[11px] text-destructive mb-1.5 px-1">
               Message too long — send as a file instead
@@ -137,12 +187,16 @@ export function ChatPanel({ log, canSend, onSend, onClose }: ChatPanelProps) {
               }
               disabled={!canSend}
               rows={1}
+              // CRITICAL: 16px font-size prevents iOS Safari's auto-zoom on
+              // focus. Anything smaller triggers the viewport zoom, which
+              // then hides the send button behind the keyboard. On sm+ we
+              // shrink it back to 14px via class override.
               className={cn(
                 "flex-1 resize-none rounded-xl px-3 py-2",
                 "bg-muted/40 border border-border/40",
-                "text-sm placeholder:text-muted-foreground/70",
+                "text-base sm:text-sm placeholder:text-muted-foreground/70",
                 "focus:outline-none focus:ring-2 focus:ring-primary/40",
-                "max-h-32 min-h-[36px]",
+                "max-h-32 min-h-[40px]",
                 "disabled:opacity-50",
               )}
               style={{ lineHeight: "1.4" }}
@@ -152,7 +206,7 @@ export function ChatPanel({ log, canSend, onSend, onClose }: ChatPanelProps) {
               disabled={!canSend || !draft.trim() || overLimit}
               aria-label="Send message"
               className={cn(
-                "h-9 w-9 flex items-center justify-center rounded-xl shrink-0",
+                "h-10 w-10 sm:h-9 sm:w-9 flex items-center justify-center rounded-xl shrink-0",
                 "bg-primary text-primary-foreground shadow-sm",
                 "hover:bg-primary/90 active:scale-95 transition-all duration-150",
                 "disabled:opacity-40 disabled:pointer-events-none",
