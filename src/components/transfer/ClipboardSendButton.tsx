@@ -12,8 +12,8 @@ interface ClipboardSendButtonProps {
   canSend: boolean;
   /** Called when the clipboard holds text (routed to the preview floater). */
   onClipboardText: (text: string) => void;
-  /** Called when the clipboard holds an image (routed to the file-send flow). */
-  onClipboardImage: (image: File) => void;
+  /** Called with every image file found in the clipboard (file-send flow). */
+  onClipboardImages: (images: File[]) => void;
   /** Visual variant: pill is prominent, inline is subdued, icon fits header. */
   variant?: "pill" | "inline" | "icon";
   className?: string;
@@ -32,7 +32,7 @@ interface ClipboardSendButtonProps {
 export function ClipboardSendButton({
   canSend,
   onClipboardText,
-  onClipboardImage,
+  onClipboardImages,
   variant = "inline",
   className,
 }: ClipboardSendButtonProps) {
@@ -59,37 +59,46 @@ export function ClipboardSendButton({
     try {
       if (hasRichRead) {
         const items = await navigator.clipboard.read();
+
+        // Collect every image across items — some browsers surface multiple
+        // selected images as separate ClipboardItems in one read() call.
+        const imageFiles: File[] = [];
         for (const item of items) {
-          // Images first — screenshots etc. are the big win for mobile users.
           const imageType = item.types.find((t) =>
             CLIPBOARD_IMAGE_MIME_TYPES.includes(t),
           );
-          if (imageType) {
-            const blob = await item.getType(imageType);
-            const file = new File(
-              [blob],
-              makePastedImageFilename(imageType),
-              { type: imageType, lastModified: Date.now() },
-            );
-            onClipboardImage(file);
-            return;
-          }
-          if (item.types.includes("text/plain")) {
-            const blob = await item.getType("text/plain");
-            const text = await blob.text();
-            if (!text) continue;
-            if (new Blob([text]).size > MAX_CLIPBOARD_TEXT_BYTES) {
-              toast.error("Clipboard too large", {
-                description: "Send it as a file instead",
-                icon: "⚠️",
-                duration: 3_000,
-              });
-              return;
-            }
-            onClipboardText(text);
-            return;
-          }
+          if (!imageType) continue;
+          const blob = await item.getType(imageType);
+          imageFiles.push(
+            new File([blob], makePastedImageFilename(imageType), {
+              type: imageType,
+              lastModified: Date.now(),
+            }),
+          );
         }
+        if (imageFiles.length > 0) {
+          onClipboardImages(imageFiles);
+          return;
+        }
+
+        // No images → look for text in any item.
+        for (const item of items) {
+          if (!item.types.includes("text/plain")) continue;
+          const blob = await item.getType("text/plain");
+          const text = await blob.text();
+          if (!text) continue;
+          if (new Blob([text]).size > MAX_CLIPBOARD_TEXT_BYTES) {
+            toast.error("Clipboard too large", {
+              description: "Send it as a file instead",
+              icon: "⚠️",
+              duration: 3_000,
+            });
+            return;
+          }
+          onClipboardText(text);
+          return;
+        }
+
         toast.info("Nothing to send", {
           description: "Clipboard has no text or image",
           icon: "📋",

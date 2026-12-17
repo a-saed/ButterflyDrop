@@ -67,22 +67,41 @@ export const CLIPBOARD_IMAGE_MIME_TYPES: readonly string[] = [
 ];
 
 /**
- * Pull the first image file from a native ClipboardEvent's DataTransfer list,
- * or null if none is present. Used by the paste-to-send handler so a user
- * who paste-sends a screenshot is routed into the file-transfer path.
+ * Pull every image file from a native ClipboardEvent's DataTransfer list.
+ * Browsers that expose a multi-image clipboard (e.g. selecting several photos
+ * in an image viewer and hitting copy) hand them over as separate items; we
+ * forward all of them so users don't have to paste repeatedly.
  */
-export function extractImageFromClipboardEvent(
+export function extractImagesFromClipboardEvent(
   event: ClipboardEvent,
-): File | null {
+): File[] {
   const items = event.clipboardData?.items;
-  if (!items) return null;
+  if (!items) return [];
+  const images: File[] = [];
   for (const item of items) {
     if (item.kind !== "file") continue;
     if (!CLIPBOARD_IMAGE_MIME_TYPES.includes(item.type)) continue;
     const file = item.getAsFile();
-    if (file) return file;
+    if (file) images.push(file);
   }
-  return null;
+  return images;
+}
+
+/**
+ * Pull EVERY file (image or otherwise) from a native ClipboardEvent. Used so
+ * that a user who selected multiple files in their OS file manager and
+ * copied + pasted into BDP gets them all forwarded in one go.
+ */
+export function extractFilesFromClipboardEvent(event: ClipboardEvent): File[] {
+  const items = event.clipboardData?.items;
+  if (!items) return [];
+  const files: File[] = [];
+  for (const item of items) {
+    if (item.kind !== "file") continue;
+    const file = item.getAsFile();
+    if (file) files.push(file);
+  }
+  return files;
 }
 
 /**

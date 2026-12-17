@@ -25,7 +25,7 @@ import { ClipboardSendButton } from "@/components/transfer/ClipboardSendButton";
 import {
   CLIPBOARD_MESSAGE_TYPE,
   MAX_CLIPBOARD_TEXT_BYTES,
-  extractImageFromClipboardEvent,
+  extractFilesFromClipboardEvent,
   makePastedImageFilename,
   previewClipboardText,
   type ClipboardMessage,
@@ -273,22 +273,31 @@ function AppContent() {
       // No peers = nothing to send to; let the paste through to the browser.
       if (readyPeers.length === 0) return;
 
-      // Images go through the file-transfer flow: route them into the selected
-      // files bucket so the usual "Send to [peer]" button handles the rest.
-      const image = extractImageFromClipboardEvent(event);
-      if (image) {
+      // Files (images + anything else the browser exposes) go through the
+      // file-transfer flow: push them all into the selected bucket so the
+      // user can hit Send once for the whole batch.
+      const files = extractFilesFromClipboardEvent(event);
+      if (files.length > 0) {
         event.preventDefault();
-        const named = new File(
-          [image],
-          image.name || makePastedImageFilename(image.type),
-          { type: image.type, lastModified: Date.now() },
+        const named = files.map((f) =>
+          f.name && f.name !== "image.png"
+            ? f
+            : new File([f], makePastedImageFilename(f.type), {
+                type: f.type,
+                lastModified: Date.now(),
+              }),
         );
-        setSelectedFiles((prev) => [...prev, named]);
-        toast.success("Pasted image ready to send", {
-          icon: "🖼️",
-          description: "Pick a device and hit Send",
-          duration: 3_000,
-        });
+        setSelectedFiles((prev) => [...prev, ...named]);
+        toast.success(
+          files.length === 1
+            ? "Pasted 1 file ready to send"
+            : `Pasted ${files.length} files ready to send`,
+          {
+            icon: "🖼️",
+            description: "Pick a device and hit Send",
+            duration: 3_000,
+          },
+        );
         return;
       }
 
@@ -797,17 +806,29 @@ function AppContent() {
             <div className="flex items-center gap-0.5 shrink-0">
               {shareableUrl && <ShareLink url={shareableUrl} compact />}
               <QRScanner onScanSuccess={handleQRScanSuccess} />
-              {activeTab === "send" && clipboardTargetPeers.length > 0 && (
+              {clipboardTargetPeers.length > 0 && (
                 <ClipboardSendButton
                   canSend
-                  onClipboardText={openClipboardPreview}
-                  onClipboardImage={(file) => {
-                    setSelectedFiles((prev) => [...prev, file]);
-                    toast.success("Pasted image ready to send", {
-                      icon: "🖼️",
-                      description: "Pick a device and hit Send",
-                      duration: 3_000,
-                    });
+                  onClipboardText={(text) => {
+                    // Switch to Send tab so the preview floater lands in a
+                    // relevant context; sending from Sync tab would hide the
+                    // file list the user expects to see.
+                    setActiveTab("send");
+                    openClipboardPreview(text);
+                  }}
+                  onClipboardImages={(files) => {
+                    setActiveTab("send");
+                    setSelectedFiles((prev) => [...prev, ...files]);
+                    toast.success(
+                      files.length === 1
+                        ? "Pasted image ready to send"
+                        : `Pasted ${files.length} images ready to send`,
+                      {
+                        icon: "🖼️",
+                        description: "Pick a device and hit Send",
+                        duration: 3_000,
+                      },
+                    );
                   }}
                   variant="icon"
                 />
