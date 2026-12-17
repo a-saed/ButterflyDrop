@@ -51,3 +51,63 @@ export function previewClipboardText(text: string, maxChars = 80): string {
   if (collapsed.length <= maxChars) return collapsed;
   return collapsed.slice(0, maxChars - 1) + "…";
 }
+
+/**
+ * MIME types we treat as "images in the clipboard worth sending as files."
+ * Keep this focused — exotic image formats that no mobile OS surfaces in copy
+ * flows aren't worth the complexity.
+ */
+export const CLIPBOARD_IMAGE_MIME_TYPES: readonly string[] = [
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "image/heic",
+  "image/heif",
+];
+
+/**
+ * Pull the first image file from a native ClipboardEvent's DataTransfer list,
+ * or null if none is present. Used by the paste-to-send handler so a user
+ * who paste-sends a screenshot is routed into the file-transfer path.
+ */
+export function extractImageFromClipboardEvent(
+  event: ClipboardEvent,
+): File | null {
+  const items = event.clipboardData?.items;
+  if (!items) return null;
+  for (const item of items) {
+    if (item.kind !== "file") continue;
+    if (!CLIPBOARD_IMAGE_MIME_TYPES.includes(item.type)) continue;
+    const file = item.getAsFile();
+    if (file) return file;
+  }
+  return null;
+}
+
+/**
+ * Build a sensible filename for a pasted image so the receiver can save it
+ * without a random "image.png". Uses the current timestamp for uniqueness.
+ */
+export function makePastedImageFilename(mimeType: string): string {
+  const ext =
+    mimeType === "image/png"
+      ? "png"
+      : mimeType === "image/jpeg"
+        ? "jpg"
+        : mimeType === "image/webp"
+          ? "webp"
+          : mimeType === "image/gif"
+            ? "gif"
+            : mimeType === "image/heic" || mimeType === "image/heif"
+              ? "heic"
+              : "bin";
+  // 20261218-203144-abc
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const stamp =
+    `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}` +
+    `-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  const rand = Math.random().toString(36).slice(2, 5);
+  return `pasted-${stamp}-${rand}.${ext}`;
+}

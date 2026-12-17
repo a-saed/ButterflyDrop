@@ -25,6 +25,8 @@ import { ClipboardSendButton } from "@/components/transfer/ClipboardSendButton";
 import {
   CLIPBOARD_MESSAGE_TYPE,
   MAX_CLIPBOARD_TEXT_BYTES,
+  extractImageFromClipboardEvent,
+  makePastedImageFilename,
   previewClipboardText,
   type ClipboardMessage,
 } from "@/lib/clipboardMessage";
@@ -271,6 +273,25 @@ function AppContent() {
       // No peers = nothing to send to; let the paste through to the browser.
       if (readyPeers.length === 0) return;
 
+      // Images go through the file-transfer flow: route them into the selected
+      // files bucket so the usual "Send to [peer]" button handles the rest.
+      const image = extractImageFromClipboardEvent(event);
+      if (image) {
+        event.preventDefault();
+        const named = new File(
+          [image],
+          image.name || makePastedImageFilename(image.type),
+          { type: image.type, lastModified: Date.now() },
+        );
+        setSelectedFiles((prev) => [...prev, named]);
+        toast.success("Pasted image ready to send", {
+          icon: "🖼️",
+          description: "Pick a device and hit Send",
+          duration: 3_000,
+        });
+        return;
+      }
+
       const text = event.clipboardData?.getData("text/plain") ?? "";
       if (!text) return;
 
@@ -302,24 +323,6 @@ function AppContent() {
     [peers, readyPeers],
   );
 
-  // ── Clipboard hint pill ───────────────────────────────────────────────────
-  // The first time a peer becomes ready in this session, show a short toast
-  // telling the user about the clipboard feature so they can discover it
-  // without reading docs. Fires once per browser session.
-  const clipboardHintShownRef = useRef(false);
-  useEffect(() => {
-    if (clipboardHintShownRef.current) return;
-    if (clipboardTargetPeers.length === 0) return;
-    clipboardHintShownRef.current = true;
-
-    const timer = setTimeout(() => {
-      toast("📋 Clipboard sharing is on", {
-        description: "Paste anywhere or tap the clipboard button to send",
-        duration: 6_000,
-      });
-    }, 1_500); // small delay so the connect toast lands first
-    return () => clearTimeout(timer);
-  }, [clipboardTargetPeers.length]);
 
   /**
    * Opens the clipboard preview floater with the given text. Used by both the
@@ -794,6 +797,21 @@ function AppContent() {
             <div className="flex items-center gap-0.5 shrink-0">
               {shareableUrl && <ShareLink url={shareableUrl} compact />}
               <QRScanner onScanSuccess={handleQRScanSuccess} />
+              {activeTab === "send" && clipboardTargetPeers.length > 0 && (
+                <ClipboardSendButton
+                  canSend
+                  onClipboardText={openClipboardPreview}
+                  onClipboardImage={(file) => {
+                    setSelectedFiles((prev) => [...prev, file]);
+                    toast.success("Pasted image ready to send", {
+                      icon: "🖼️",
+                      description: "Pick a device and hit Send",
+                      duration: 3_000,
+                    });
+                  }}
+                  variant="icon"
+                />
+              )}
               <ConnectionStatus
                 peerCount={readyPeers.length}
                 sessionId={session.session?.id ?? null}
@@ -907,48 +925,40 @@ function AppContent() {
                         </div>
                       </div>
                     ) : (
-                      /* ── Drop hint + Clipboard button ── */
-                      <div className="flex items-stretch gap-2">
-                        <button
-                          onClick={() =>
-                            document.getElementById("file-input")?.click()
-                          }
+                      /* ── Drop hint ── */
+                      <button
+                        onClick={() =>
+                          document.getElementById("file-input")?.click()
+                        }
+                        className={cn(
+                          "w-full flex items-center justify-center gap-2.5 px-4 py-3.5 rounded-2xl",
+                          "border-2 border-dashed transition-all duration-200 active:scale-[0.98]",
+                          peers.length > 0
+                            ? "border-primary/40 bg-primary/5 hover:bg-primary/10 hover:border-primary/60"
+                            : "border-border/40 bg-background/60 hover:bg-background/80",
+                        )}
+                      >
+                        <Upload
                           className={cn(
-                            "flex-1 flex items-center justify-center gap-2.5 px-4 py-3.5 rounded-2xl",
-                            "border-2 border-dashed transition-all duration-200 active:scale-[0.98]",
+                            "h-4 w-4 shrink-0",
                             peers.length > 0
-                              ? "border-primary/40 bg-primary/5 hover:bg-primary/10 hover:border-primary/60"
-                              : "border-border/40 bg-background/60 hover:bg-background/80",
+                              ? "text-primary"
+                              : "text-muted-foreground/60",
+                          )}
+                        />
+                        <span
+                          className={cn(
+                            "text-sm font-medium",
+                            peers.length > 0
+                              ? "text-primary"
+                              : "text-muted-foreground/70",
                           )}
                         >
-                          <Upload
-                            className={cn(
-                              "h-4 w-4 shrink-0",
-                              peers.length > 0
-                                ? "text-primary"
-                                : "text-muted-foreground/60",
-                            )}
-                          />
-                          <span
-                            className={cn(
-                              "text-sm font-medium",
-                              peers.length > 0
-                                ? "text-primary"
-                                : "text-muted-foreground/70",
-                            )}
-                          >
-                            {peers.length > 0
-                              ? `Drop files to send to ${selectedPeerName}`
-                              : "Drop files or tap to select"}
-                          </span>
-                        </button>
-                        <ClipboardSendButton
-                          canSend={clipboardTargetPeers.length > 0}
-                          onClipboardRead={openClipboardPreview}
-                          variant="inline"
-                          className="shrink-0"
-                        />
-                      </div>
+                          {peers.length > 0
+                            ? `Drop files to send to ${selectedPeerName}`
+                            : "Drop files or tap to select"}
+                        </span>
+                      </button>
                     )}
                   </>
                 )}
