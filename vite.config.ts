@@ -47,8 +47,31 @@ export default defineConfig({
             files: [
               {
                 name: "files",
-                // Accept any file type — BDP sends raw bytes regardless
-                accept: ["*/*"],
+                // iOS Safari 16.4+ requires explicit MIME types / extensions
+                // and silently refuses to show the app in the share sheet if
+                // only wildcards are listed. Cover the common file kinds users
+                // actually share; Android Chrome treats this as a hint only.
+                accept: [
+                  "image/*",
+                  "video/*",
+                  "audio/*",
+                  "application/pdf",
+                  "application/zip",
+                  "application/octet-stream",
+                  "text/*",
+                  ".jpg",
+                  ".jpeg",
+                  ".png",
+                  ".gif",
+                  ".webp",
+                  ".heic",
+                  ".mp4",
+                  ".mov",
+                  ".mp3",
+                  ".pdf",
+                  ".zip",
+                  ".txt",
+                ],
               },
             ],
           },
