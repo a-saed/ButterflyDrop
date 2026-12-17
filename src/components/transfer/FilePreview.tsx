@@ -193,82 +193,107 @@ export function FullPreview({
 
   return (
     <div
-      className="fixed inset-0 z-[60] bg-black/85 backdrop-blur-sm flex flex-col animate-in fade-in-0 duration-150"
+      className={cn(
+        "fixed inset-0 z-[60] flex items-center justify-center",
+        "bg-black/50 backdrop-blur-sm",
+        "animate-in fade-in-0 duration-150",
+        "p-4 sm:p-8",
+      )}
       onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Preview of ${file.metadata.name}`}
     >
-      {/* Header */}
       <div
-        className="shrink-0 flex items-center justify-between gap-3 px-4 py-3"
+        className={cn(
+          "relative flex flex-col overflow-hidden",
+          "bg-background border border-border/50 shadow-2xl",
+          "rounded-2xl",
+          "w-full max-w-3xl",
+          "max-h-[85vh] sm:max-h-[90vh]",
+          "animate-in zoom-in-95 duration-150",
+        )}
+        onClick={(e) => e.stopPropagation()}
         style={{
-          paddingTop: "max(0.75rem, env(safe-area-inset-top, 0px))",
+          // Leave room for the iOS notch / status bar on mobile fullscreen.
+          marginTop: "max(0px, env(safe-area-inset-top, 0px))",
         }}
-        onClick={(e) => e.stopPropagation()}
       >
-        <div className="min-w-0 text-white/90">
-          <p className="text-sm font-medium truncate">{file.metadata.name}</p>
-          <p className="text-xs text-white/60">
-            {formatBytes(file.metadata.size)}
-          </p>
+        {/* Header */}
+        <div className="shrink-0 flex items-center justify-between gap-3 px-4 py-3 border-b border-border/40">
+          <div className="min-w-0">
+            <p className="text-sm font-medium truncate">{file.metadata.name}</p>
+            <p className="text-xs text-muted-foreground">
+              {formatBytes(file.metadata.size)}
+            </p>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              onClick={onDownload}
+              aria-label="Download"
+              title="Download"
+              className="h-9 w-9 flex items-center justify-center rounded-md text-muted-foreground hover:text-foreground hover:bg-accent transition-colors"
+            >
+              <Download className="h-4 w-4" />
+            </button>
+            <button
+              onClick={onClose}
+              aria-label="Close preview"
+              className="h-9 w-9 flex items-center justify-center rounded-md text-muted-foreground hover:text-foreground hover:bg-accent transition-colors"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
-        <div className="flex items-center gap-1 shrink-0">
-          <button
-            onClick={onDownload}
-            aria-label="Download"
-            className="h-9 w-9 flex items-center justify-center rounded-md text-white/90 hover:bg-white/10 transition-colors"
-          >
-            <Download className="h-5 w-5" />
-          </button>
-          <button
-            onClick={onClose}
-            aria-label="Close preview"
-            className="h-9 w-9 flex items-center justify-center rounded-md text-white/90 hover:bg-white/10 transition-colors"
-          >
-            <X className="h-5 w-5" />
-          </button>
-        </div>
-      </div>
 
-      {/* Body */}
-      <div
-        className="flex-1 min-h-0 flex items-center justify-center p-4 overflow-auto"
-        onClick={(e) => e.stopPropagation()}
-      >
-        {isPreviewableImage(type) && (
-          <img
-            src={url}
-            alt={file.metadata.name}
-            className="max-w-full max-h-full object-contain rounded-lg"
-          />
-        )}
-        {isPreviewableVideo(type) && (
-          <video
-            src={url}
-            controls
-            autoPlay
-            className="max-w-full max-h-full rounded-lg bg-black"
-          />
-        )}
-        {isPreviewableAudio(type) && (
-          <audio src={url} controls autoPlay className="w-full max-w-md" />
-        )}
-        {isPreviewablePdf(type) && (
-          <iframe
-            src={url}
-            title={file.metadata.name}
-            className="w-full h-full bg-white rounded-lg"
-          />
-        )}
-        {isPreviewableText(type) && (
-          <pre
-            className={cn(
-              "max-w-full max-h-full overflow-auto rounded-lg",
-              "bg-background/95 text-foreground text-xs p-4",
-              "font-mono whitespace-pre-wrap break-words",
-            )}
-          >
-            {textContent ?? "Loading…"}
-          </pre>
-        )}
+        {/* Body — keeps the dialog's rounded corners even when the content
+            bleeds to the edge (image/pdf). min-h-0 so flex children can
+            shrink below their intrinsic size. */}
+        <div className="flex-1 min-h-0 flex items-center justify-center overflow-auto bg-muted/30">
+          {isPreviewableImage(type) && (
+            <img
+              src={url}
+              alt={file.metadata.name}
+              className="max-w-full max-h-full object-contain"
+            />
+          )}
+          {isPreviewableVideo(type) && (
+            <video
+              src={url}
+              controls
+              autoPlay
+              className="max-w-full max-h-full bg-black"
+            />
+          )}
+          {isPreviewableAudio(type) && (
+            <div className="p-6 w-full flex items-center justify-center">
+              <audio
+                src={url}
+                controls
+                autoPlay
+                className="w-full max-w-md"
+              />
+            </div>
+          )}
+          {isPreviewablePdf(type) && (
+            <iframe
+              src={url}
+              title={file.metadata.name}
+              className="w-full h-full min-h-[60vh] bg-white border-0"
+            />
+          )}
+          {isPreviewableText(type) && (
+            <pre
+              className={cn(
+                "w-full h-full max-h-full overflow-auto",
+                "bg-background text-foreground text-xs p-4",
+                "font-mono whitespace-pre-wrap break-words",
+              )}
+            >
+              {textContent ?? "Loading…"}
+            </pre>
+          )}
+        </div>
       </div>
     </div>
   );
