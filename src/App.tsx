@@ -26,6 +26,7 @@ import { ChatPanel } from "@/components/transfer/ChatPanel";
 import { ChatToggleButton } from "@/components/transfer/ChatToggleButton";
 import {
   CHAT_MESSAGE_TYPE,
+  EVERYONE_THREAD_ID,
   makeChatId,
   type ChatLogEntry,
   type ChatMessage,
@@ -275,74 +276,156 @@ function AppContent() {
   }, [registerClipboardHandler]);
 
   // ── Chat ────────────────────────────────────────────────────────────────
-  // All messages (sent and received) live in a single log so the panel can
-  // render in order. The log is intentionally in-memory only; closing the
-  // tab clears it. If we ever want persistence, swap this for localStorage
-  // keyed by session id.
+  // Log is a single in-memory array — the ChatPanel filters per thread for
+  // display. ChatMessage.scope distinguishes broadcast ("Everyone") from
+  // direct messages; entry.peerId identifies which thread a direct message
+  // belongs to (the other participant, from our POV).
   const [chatLog, setChatLog] = useState<ChatLogEntry[]>([]);
   const [chatOpen, setChatOpen] = useState(false);
-  const [unreadCount, setUnreadCount] = useState(0);
+  const [selectedThread, setSelectedThread] =
+    useState<string>(EVERYONE_THREAD_ID);
+  // Per-thread read watermarks. A message is unread if it arrived while its
+  // thread was not currently selected AND the panel was closed, OR the panel
+  // was open on a different thread. Read state advances when the thread is
+  // viewed; opening the panel counts as viewing the current selection.
+  const [readByThread, setReadByThread] = useState<Record<string, number>>({});
+
   const chatOpenRef = useRef(false);
+  const selectedThreadRef = useRef(selectedThread);
   useEffect(() => {
     chatOpenRef.current = chatOpen;
   }, [chatOpen]);
+  useEffect(() => {
+    selectedThreadRef.current = selectedThread;
+  }, [selectedThread]);
 
-  // Reset unread count when opening — done on the click itself so it doesn't
-  // trip the "setState in effect" lint, and runs exactly once per open.
+  // Mark a thread as fully read up to "now" — used on open and on tab switch.
+  const markThreadRead = useCallback((threadId: string) => {
+    setReadByThread((prev) => ({ ...prev, [threadId]: Date.now() }));
+  }, []);
+
   const openChat = useCallback(() => {
     setChatOpen(true);
-    setUnreadCount(0);
-  }, []);
+    markThreadRead(selectedThreadRef.current);
+  }, [markThreadRead]);
+
+  const selectThread = useCallback(
+    (threadId: string) => {
+      setSelectedThread(threadId);
+      markThreadRead(threadId);
+    },
+    [markThreadRead],
+  );
+
+  // Compute unread counts per thread from the log and read watermarks.
+  const unreadByThread = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const entry of chatLog) {
+      if (entry.direction !== "received") continue;
+      const threadId =
+        entry.message.scope === "direct"
+          ? (entry.peerId ?? EVERYONE_THREAD_ID)
+          : EVERYONE_THREAD_ID;
+      const readAt = readByThread[threadId] ?? 0;
+      if (entry.message.timestamp > readAt) {
+        counts[threadId] = (counts[threadId] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [chatLog, readByThread]);
+
+  const totalUnread = useMemo(
+    () => Object.values(unreadByThread).reduce((a, b) => a + b, 0),
+    [unreadByThread],
+  );
 
   useEffect(() => {
     return registerChatHandler((peerId, message) => {
       setChatLog((prev) => {
-        // Defensive dedupe — if the sender somehow resent the same message id
-        // (reconnect retry), don't show it twice.
         if (prev.some((e) => e.message.id === message.id)) return prev;
         return [...prev, { message, direction: "received", peerId }];
       });
       playFileReceivedRef.current();
-      if (!chatOpenRef.current) {
-        setUnreadCount((c) => Math.min(c + 1, 99));
+      // Auto-advance the read watermark if the matching thread is already
+      // visible — otherwise the unread counter would tick up for a message
+      // the user is literally looking at.
+      const threadId =
+        message.scope === "direct" ? peerId : EVERYONE_THREAD_ID;
+      if (chatOpenRef.current && selectedThreadRef.current === threadId) {
+        markThreadRead(threadId);
       }
     });
-  }, [registerChatHandler]);
+  }, [registerChatHandler, markThreadRead]);
 
   const handleChatSend = useCallback(
-    (text: string) => {
+    (text: string, threadId: string) => {
+      const isBroadcast = threadId === EVERYONE_THREAD_ID;
+
+      if (isBroadcast) {
+        // One message id, same payload, sent to every ready peer. We log one
+        // "sent" entry locally since broadcast is a single logical event.
+        const message: ChatMessage = {
+          type: CHAT_MESSAGE_TYPE,
+          id: makeChatId(),
+          content: text,
+          senderName: getDeviceName(),
+          timestamp: Date.now(),
+          scope: "broadcast",
+        };
+        const payload = JSON.stringify(message);
+        let delivered = 0;
+        for (const peer of peers) {
+          if (!readyPeers.includes(peer.id)) continue;
+          const dc = getDataChannelForPeer(peer.id);
+          if (dc && dc.readyState === "open") {
+            try {
+              dc.send(payload);
+              delivered++;
+            } catch (err) {
+              console.error(`Broadcast to ${peer.id} failed:`, err);
+            }
+          }
+        }
+        if (delivered === 0) {
+          toast.error("No peers reachable", { duration: 2_500 });
+          return;
+        }
+        setChatLog((prev) => [
+          ...prev,
+          { message, direction: "sent", peerId: null },
+        ]);
+        return;
+      }
+
+      // Direct message: fresh id, new logical message addressed to this peer.
       const message: ChatMessage = {
         type: CHAT_MESSAGE_TYPE,
         id: makeChatId(),
         content: text,
         senderName: getDeviceName(),
         timestamp: Date.now(),
+        scope: "direct",
       };
-
-      // Broadcast to every ready peer — this is a group session.
-      const payload = JSON.stringify(message);
-      let delivered = 0;
-      for (const peer of peers) {
-        if (!readyPeers.includes(peer.id)) continue;
-        const dc = getDataChannelForPeer(peer.id);
-        if (dc && dc.readyState === "open") {
-          try {
-            dc.send(payload);
-            delivered++;
-          } catch (err) {
-            console.error(`Chat send to ${peer.id} failed:`, err);
-          }
-        }
-      }
-
-      if (delivered === 0) {
-        toast.error("No peers reachable", { duration: 2_500 });
+      const dc = getDataChannelForPeer(threadId);
+      if (!dc || dc.readyState !== "open") {
+        toast.error("That peer isn't reachable", { duration: 2_500 });
         return;
       }
-
+      try {
+        dc.send(JSON.stringify(message));
+      } catch (err) {
+        console.error(`DM to ${threadId} failed:`, err);
+        toast.error("Send failed", {
+          description: err instanceof Error ? err.message : "Unknown error",
+          duration: 3_000,
+        });
+        return;
+      }
+      // peerId on sent DMs identifies the other participant (the thread),
+      // so the panel can filter it into the right conversation.
       setChatLog((prev) => [
         ...prev,
-        { message, direction: "sent", peerId: null },
+        { message, direction: "sent", peerId: threadId },
       ]);
     },
     [peers, readyPeers, getDataChannelForPeer],
@@ -901,7 +984,7 @@ function AppContent() {
               {clipboardTargetPeers.length > 0 && (
                 <ChatToggleButton
                   onClick={openChat}
-                  unreadCount={unreadCount}
+                  unreadCount={totalUnread}
                 />
               )}
               {clipboardTargetPeers.length > 0 && (
@@ -1258,7 +1341,11 @@ function AppContent() {
       {chatOpen && (
         <ChatPanel
           log={chatLog}
-          canSend={clipboardTargetPeers.length > 0}
+          peers={peers}
+          readyPeerIds={readyPeers}
+          selectedThread={selectedThread}
+          onSelectThread={selectThread}
+          unreadByThread={unreadByThread}
           onSend={handleChatSend}
           onClose={() => setChatOpen(false)}
         />

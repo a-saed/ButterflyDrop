@@ -24,6 +24,16 @@ export interface ChatMessage {
   senderName: string;
   /** Unix epoch milliseconds, set at send time on the sender's device. */
   timestamp: number;
+  /**
+   * Thread scope:
+   * - 'broadcast' — intended for every connected peer ("Everyone" thread)
+   * - 'direct'    — this copy was sent only to the receiver; it belongs in
+   *                 the 1-on-1 thread between sender and receiver.
+   * Receivers filter messages into the right thread using this flag; a DM
+   * never shows up in another peer's Everyone tab. Older clients that lack
+   * the field are treated as broadcast for backward compatibility.
+   */
+  scope?: "broadcast" | "direct";
 }
 
 export function isChatMessage(v: unknown): v is ChatMessage {
@@ -34,9 +44,16 @@ export function isChatMessage(v: unknown): v is ChatMessage {
     typeof m.id === "string" &&
     typeof m.content === "string" &&
     typeof m.senderName === "string" &&
-    typeof m.timestamp === "number"
+    typeof m.timestamp === "number" &&
+    (m.scope === undefined || m.scope === "broadcast" || m.scope === "direct")
   );
 }
+
+/**
+ * Sentinel peerId used by the UI to represent the "Everyone" thread. Not a
+ * real peer; chosen so it can never collide with a server-issued peer id.
+ */
+export const EVERYONE_THREAD_ID = "__everyone__" as const;
 
 /**
  * Local chat log entry. Combines on-wire ChatMessage with a direction flag so
