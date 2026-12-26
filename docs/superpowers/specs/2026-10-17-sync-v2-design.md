@@ -1,6 +1,6 @@
 # Butterfly Sync v2 — Design
 
-Status: draft for approval · Date: 2026-10-17 · Supersedes `BDP_PROTOCOL.md` and `BDP_IMPLEMENTATION.md`
+Status: approved · Date: 2026-10-17, amended 2026-12-26 (sync anywhere via TURN fallback; Render hosting; reuse of newer app pieces) · Supersedes `BDP_PROTOCOL.md` and `BDP_IMPLEMENTATION.md`
 
 ---
 
@@ -15,7 +15,7 @@ The one-shot "drop" feature stays exactly as it is. Sync is a second mode beside
 ## 2. Goals, non-goals, anti-goals
 
 **Goals**
-1. Trust a device once (QR scan); afterwards, devices find each other and sync without any user action beyond opening the app.
+1. Trust a device once (QR scan); afterwards, devices find each other and sync without any user action beyond opening the app — on the same Wi‑Fi or on different networks (amended 2026-12-26).
 2. Any folder can be shared to any trusted device; the synced copy on every device converges to the same content, and where the browser can write to the user's own folder it is mirrored both ways.
 3. Identical mental model and UI on Chrome, Edge, Firefox, Safari, Android and iOS. Platform differences surface as a small "where this folder lives" detail, never as a missing feature.
 4. LAN-speed transfers: the Wi‑Fi link, not the app, is the bottleneck.
@@ -25,7 +25,7 @@ The one-shot "drop" feature stays exactly as it is. Sync is a second mode beside
 
 **Non-goals (v1)**
 - Syncing while the app is closed or in the background.
-- A relay or TURN server for devices on different networks. (Cross-network connections are allowed when NAT traversal happens to succeed, but not promised.)
+- A store-and-forward relay (server holding data for an offline device). Both devices must be online at the same time. TURN is used only as a live path (§5.3).
 - File version history.
 - Selective-sync UI (include/exclude patterns beyond a built-in ignore list).
 - A native helper for a real-folder mirror on desktop Firefox/Safari. (Designed for, not built.)
@@ -54,9 +54,10 @@ The one-shot "drop" feature stays exactly as it is. Sync is a second mode beside
 | `beforeinstallprompt` is Chromium-only. | Install UX is per-platform copy, not one button. |
 | Brave ships with the File System Access API disabled (probe, Brave/Chromium 153); it works once `brave://flags/#file-system-access-api` is enabled. | Feature-detect `showDirectoryPicker` at runtime, never the UA. On Brave, show a one-line hint under the hidden "Folder on this device" option explaining the flag. |
 | WebCrypto Ed25519 is not universal; ECDSA P-256 and ECDH P-256 are. | Identity keys are ECDSA P-256. |
+| Cloudflare TURN is live (since 2026-12-17), brokered by the signaling server's `/turn-credentials` endpoint and assembled client-side by `buildIceServers()` in `src/lib/webrtc/config.ts`; it carries only DTLS-encrypted bytes. Relayed traffic is metered on the Cloudflare account. | Sync reuses the same ICE server list. Direct paths are preferred by ICE automatically; TURN is the fallback. The UI shows when a peer is connected through the relay. |
 | Phone hotspots (iOS Personal Hotspot verified; Android likely) do not answer mDNS on the tethering interface, so mDNS-hidden host candidates never resolve and same-NAT srflx pairs do not hairpin. | Add predictable hotspot addresses as extra remote candidates; offer camera permission to reveal real addresses when stalled. See 2026-10-19-hotspot-connectivity-design.md. |
 
-Existing stack constraints: React 19, TypeScript, Vite, Tailwind + shadcn/ui, pnpm, Node `ws` signaling server on Fly.io (proxy: real client IP arrives in `Fly-Client-IP`), frontend on Vercel. Keep these.
+Existing stack constraints: React 19, TypeScript, Vite, Tailwind + shadcn/ui, pnpm, Node `ws` signaling server on Render (free plan: cold starts, handled by the existing `useServerWarmup`; behind a proxy, so the real client IP must be read from the forwarded-for header, verified on Render before relying on it), frontend on Vercel. Keep these.
 
 ## 4. Model
 
@@ -90,7 +91,7 @@ Pairs, sessions and relays from the old design no longer exist as concepts.
 
 On open, each device connects to the server and sends `device-register {deviceId, publicKey, name, platform, trusted: deviceId[]}` followed by a signed response to a server nonce (proves key possession; prevents presence spoofing). The server keeps `{deviceId → socket, publicKey, netKey, name, platform}` in memory.
 
-`netKey` is computed by the server from the client's public address (`Fly-Client-IP`): the full IPv4 address, or the /64 prefix for IPv6, hashed with a server secret. Devices with equal `netKey` are **nearby**. Devices behind carrier-grade NAT or VPNs may fail to be grouped; trust-based connection covers them.
+`netKey` is computed by the server from the client's public address (first hop of the proxy's forwarded-for header on Render): the full IPv4 address, or the /64 prefix for IPv6, hashed with a server secret. Devices with equal `netKey` are **nearby**. Devices behind carrier-grade NAT or VPNs may fail to be grouped; trust-based connection covers them.
 
 The server pushes `presence {online: [{deviceId, nearby: bool}]}` to each device, listing only devices where trust is **mutual** (both have declared each other). Nothing is revealed for one-sided declarations.
 
@@ -102,11 +103,11 @@ When a trusted device is online, both sides want one PeerConnection. Glare is av
 
 Reconnection: on ICE failure or channel close, back off (1 s, 2 s, 4 s, … max 30 s) and retry while the peer stays online. Presence loss cancels retries.
 
-STUN only (Google's public servers already in use). No TURN.
+ICE servers: the app's existing list from `buildIceServers()` (STUN, then Cloudflare TURN, then the configured fallbacks). Direct host/srflx pairs win when they exist (same Wi‑Fi, most home networks); otherwise the connection runs through TURN, which only ever sees DTLS-encrypted bytes. The engine reads the selected candidate pair and exposes `path: 'direct' | 'relay'` per peer; the UI shows it as a quiet detail ("via relay") in the device card and diagnostics, never as a warning. Relayed syncs are not throttled in v1 (my call); the Settings diagnostics show bytes sent through the relay this session so heavy use is visible.
 
 ### 5.4 What the server knows
 
-Device IDs, public keys, display names, platform strings, a hash of the network bucket, which devices trust which, and when they are online. Never: folder names, file names, sizes, hashes, or content. Folder IDs are not sent to the server.
+Device IDs, public keys, display names, platform strings, a hash of the network bucket, which devices trust which, and when they are online. Never: folder names, file names, sizes, hashes, or content. Folder IDs are not sent to the server. When a connection is relayed, the TURN provider sees encrypted traffic volume and both endpoints' IP addresses, nothing else.
 
 ## 6. Sync engine
 
@@ -280,7 +281,7 @@ Getting bytes **in** on mobile: "Add files" (photo/file picker), "Import folder"
 
 ## 8. UX
 
-Visual language continues the current app (butterfly, ambient background, shadcn components, light/dark). Motion follows existing `ButterflyProgress`. Everything works at phone width.
+Visual language continues the current app (butterfly, ambient background, shadcn components, light/dark). Motion follows existing `ButterflyProgress`. Everything works at phone width. Reuse what the app gained since October: the file preview modal (`src/lib/filePreview.ts` and its portal modal) for the Folder screen's previews, the existing Share Target (`src/lib/shareTarget.ts`) for "Add to folder…", and the QR scanner. The bar is a polished, modern experience: optimistic UI, skeletons instead of spinners, smooth list transitions, no layout jumps while syncing.
 
 ### 8.1 Navigation
 
@@ -320,7 +321,7 @@ Add to the existing `ws` server (keep sessions for Drop):
 - Messages: `device-register`, `device-challenge`/`device-prove`, `discoverable {on}`, `presence`, `nearby-untrusted`, `device-signal`, `invite-create`, `invite-join`, `invite-signal`.
 - In-memory maps: devices by id (with declared-trusted set and discoverable flag), invites by id (TTL 10 min, single use), netKey buckets.
 - Fan-out and relay are gated on **mutual** trust (§5.2, §5.3); `nearby-untrusted` only between discoverable devices on one `netKey`.
-- `netKey = HMAC(serverSecret, ipv4 | ipv6/64)` from `Fly-Client-IP`, falling back to the socket address in development.
+- `netKey = HMAC(serverSecret, ipv4 | ipv6/64)` from the forwarded-for header (Render), falling back to the socket address in development.
 - Rate limits per device and per IP; max message size 64 KiB; presence fan-out only to trusted-or-nearby.
 - Remove `bdpRelay.ts` and `/relay/*`.
 
@@ -365,7 +366,7 @@ CI runs unit, integration and the Chromium e2e on every PR; Firefox and WebKit e
 ## 13. Decisions already made (do not reopen without the owner)
 
 - Trust devices, then share folders. No pairs.
-- Relay dropped; LAN-first; STUN only.
+- No store-and-forward relay. Sync works anywhere both devices are online: direct P2P first, Cloudflare TURN fallback through the existing ICE config (amended 2026-12-26).
 - Pull-only transfer; ≤ 64 KiB messages; one channel per peer; control frames pieced, never size-limited.
 - FastCDC chunks, SHA-256, file hash over chunk hashes.
 - Journal via `localSeq` with contiguous cursors; pending table for received-not-applied entries; no Merkle tree.
