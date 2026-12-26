@@ -1,0 +1,208 @@
+import { signJson, type Identity } from "./identity";
+import { nextBackoffMs } from "./peerLogic";
+
+export type ServerState = "connecting" | "online" | "offline";
+
+export interface SignalEvents {
+  state: ServerState;
+  presence: string[];
+  signal: { from: string; payload: unknown };
+  "invite-created": { inviteId: string; expiresAt: number };
+  "invite-joined": { inviteId: string; role: "inviter" | "joiner" };
+  "invite-signal": { inviteId: string; payload: unknown };
+  "invite-error": { inviteId: string; code: string };
+  "invite-closed": { inviteId: string };
+}
+
+export interface SocketLike {
+  readyState: number;
+  send(s: string): void;
+  close(): void;
+  onopen: (() => void) | null;
+  onclose: (() => void) | null;
+  onmessage: ((e: { data: string }) => void) | null;
+}
+
+export interface SyncSignalOptions {
+  url: string;
+  identity: Identity;
+  getTrusted: () => string[];
+  createSocket?: (url: string) => SocketLike;
+  backoff?: (attempt: number) => number;
+}
+
+type Listener = (v: never) => void;
+type Msg = { type: string } & Record<string, unknown>;
+
+export class SyncSignal {
+  private readonly listeners = new Map<keyof SignalEvents, Set<Listener>>();
+  private readonly createSocket: (url: string) => SocketLike;
+  private readonly backoff: (attempt: number) => number;
+  private sock: SocketLike | null = null;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private running = false;
+  private attempt = 0;
+  private state: ServerState | null = null;
+
+  private readonly opts: SyncSignalOptions;
+
+  constructor(opts: SyncSignalOptions) {
+    this.opts = opts;
+    this.createSocket = opts.createSocket ?? ((url) => new WebSocket(url) as unknown as SocketLike);
+    this.backoff = opts.backoff ?? nextBackoffMs;
+  }
+
+  on<K extends keyof SignalEvents>(k: K, fn: (v: SignalEvents[K]) => void): () => void {
+    let set = this.listeners.get(k);
+    if (!set) this.listeners.set(k, (set = new Set()));
+    set.add(fn as Listener);
+    return () => void set.delete(fn as Listener);
+  }
+
+  start(): void {
+    if (this.running) return;
+    this.running = true;
+    this.attempt = 0;
+    this.connect();
+  }
+
+  stop(): void {
+    if (!this.running) return;
+    this.running = false;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    const s = this.sock;
+    this.sock = null;
+    if (s) {
+      s.onopen = s.onclose = s.onmessage = null;
+      s.close();
+    }
+    this.setState("offline");
+  }
+
+  updateTrust(): void {
+    this.sendOnline({ type: "sync-trust", trusted: this.opts.getTrusted() });
+  }
+  sendSignal(to: string, payload: unknown): void {
+    this.sendOnline({ type: "sync-signal", to, payload });
+  }
+  createInvite(inviteId: string): void {
+    this.sendOnline({ type: "sync-invite-create", inviteId });
+  }
+  joinInvite(inviteId: string): void {
+    this.sendOnline({ type: "sync-invite-join", inviteId });
+  }
+  sendInviteSignal(inviteId: string, payload: unknown): void {
+    this.sendOnline({ type: "sync-invite-signal", inviteId, payload });
+  }
+  closeInvite(inviteId: string): void {
+    this.sendOnline({ type: "sync-invite-close", inviteId });
+  }
+
+  // ── internals ──────────────────────────────────────────────────────────
+
+  private emit<K extends keyof SignalEvents>(k: K, v: SignalEvents[K]): void {
+    for (const fn of [...(this.listeners.get(k) ?? [])]) (fn as (v: SignalEvents[K]) => void)(v);
+  }
+
+  private setState(s: ServerState): void {
+    if (this.state === s) return;
+    this.state = s;
+    this.emit("state", s);
+  }
+
+  /** Only hello/register may go out before `sync-registered`; everything else is dropped. */
+  private sendOnline(msg: object): void {
+    if (this.state !== "online" || !this.sock) return;
+    this.sock.send(JSON.stringify(msg));
+  }
+
+  private connect(): void {
+    this.timer = null;
+    this.setState("connecting");
+    const s = this.createSocket(this.opts.url);
+    this.sock = s;
+    s.onopen = () => {
+      if (this.sock === s) s.send(JSON.stringify({ type: "sync-hello" }));
+    };
+    s.onmessage = (e) => {
+      if (this.sock !== s) return;
+      let msg: Msg;
+      try {
+        msg = JSON.parse(e.data);
+      } catch {
+        return;
+      }
+      void this.onMessage(s, msg);
+    };
+    s.onclose = () => {
+      if (this.sock !== s) return;
+      this.sock = null;
+      this.setState("offline");
+      if (!this.running) return;
+      this.timer = setTimeout(() => {
+        if (this.running) this.connect();
+      }, this.backoff(this.attempt++));
+    };
+  }
+
+  private async onMessage(s: SocketLike, msg: Msg): Promise<void> {
+    switch (msg.type) {
+      case "sync-challenge": {
+        const { identity } = this.opts;
+        const nonce = msg.nonce as string;
+        let sig: string;
+        try {
+          sig = await signJson(identity, {
+            t: "sync-register",
+            deviceId: identity.deviceId,
+            publicKey: identity.publicKeySpki,
+            nonce,
+          });
+        } catch {
+          if (this.sock === s) s.close();
+          return;
+        }
+        if (this.sock !== s) return;
+        s.send(
+          JSON.stringify({
+            type: "sync-register",
+            deviceId: identity.deviceId,
+            publicKey: identity.publicKeySpki,
+            name: identity.name,
+            platform: identity.platform,
+            trusted: this.opts.getTrusted(),
+            nonce,
+            sig,
+          }),
+        );
+        return;
+      }
+      case "sync-registered":
+        this.attempt = 0;
+        this.setState("online");
+        return;
+      case "sync-presence":
+        this.emit("presence", msg.online as string[]);
+        return;
+      case "sync-signal":
+        this.emit("signal", { from: msg.from as string, payload: msg.payload });
+        return;
+      case "sync-invite-created":
+        this.emit("invite-created", { inviteId: msg.inviteId as string, expiresAt: msg.expiresAt as number });
+        return;
+      case "sync-invite-joined":
+        this.emit("invite-joined", { inviteId: msg.inviteId as string, role: msg.role as "inviter" | "joiner" });
+        return;
+      case "sync-invite-signal":
+        this.emit("invite-signal", { inviteId: msg.inviteId as string, payload: msg.payload });
+        return;
+      case "sync-invite-error":
+        this.emit("invite-error", { inviteId: msg.inviteId as string, code: msg.code as string });
+        return;
+      case "sync-invite-closed":
+        this.emit("invite-closed", { inviteId: msg.inviteId as string });
+        return;
+    }
+  }
+}
