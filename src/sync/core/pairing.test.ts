@@ -27,7 +27,12 @@ interface Side {
   states: PairingState[];
 }
 
-async function side(hub: SyncHub, name: string, now?: () => number): Promise<Side> {
+async function side(
+  hub: SyncHub,
+  name: string,
+  now?: () => number,
+  opts: { start?: boolean; startTimeoutMs?: number; delayTrust?: Promise<void> } = {},
+): Promise<Side> {
   const identity = await createIdentity(name, platform);
   const db = createMemorySyncDb();
   const ids: string[] = [];
@@ -44,7 +49,9 @@ async function side(hub: SyncHub, name: string, now?: () => number): Promise<Sid
     identity,
     origin: ORIGIN,
     now,
+    startTimeoutMs: opts.startTimeoutMs,
     onTrusted: async (d) => {
+      await opts.delayTrust;
       await db.putTrusted(d);
       ids.push(d.deviceId);
       trusted.push(d);
@@ -55,8 +62,10 @@ async function side(hub: SyncHub, name: string, now?: () => number): Promise<Sid
   session.onChange((s) => states.push(s));
   let online = false;
   signal.on("state", (s) => (online = s === "online"));
-  signal.start();
-  await waitFor(() => online);
+  if (opts.start !== false) {
+    signal.start();
+    await waitFor(() => online);
+  }
   return { identity, db, signal, session, trusted, states };
 }
 
@@ -149,6 +158,7 @@ describe("PairingSession", () => {
     const handlers: Partial<Record<keyof SignalEvents, (v: never) => void>> = {};
     const ids: string[] = [];
     const fake = {
+      state: "online",
       on: (k: keyof SignalEvents, fn: (v: never) => void) => ((handlers[k] = fn), () => {}),
       createInvite: (i: string) => void ids.push(i),
       joinInvite: () => {},
@@ -282,5 +292,150 @@ describe("PairingSession", () => {
     a.session.dispose();
     await waitFor(() => hub.stats().invites === 0);
     stop(a);
+  });
+});
+
+/** Session A against a hostile server that we drive by hand. */
+async function forged() {
+  const identity = await createIdentity("Laptop", platform);
+  const attacker = await createIdentity("Phone", platform);
+  const handlers: Partial<Record<keyof SignalEvents, (v: never) => void>> = {};
+  const ids: string[] = [];
+  const sent: Array<Record<string, unknown>> = [];
+  const trusted: TrustedDevice[] = [];
+  const fake = {
+    state: "online",
+    on: (k: keyof SignalEvents, fn: (v: never) => void) => ((handlers[k] = fn), () => {}),
+    createInvite: (i: string) => void ids.push(i),
+    joinInvite: () => {},
+    sendInviteSignal: (_i: string, p: Record<string, unknown>) => void sent.push(p),
+    closeInvite: () => {},
+    updateTrust: () => {},
+  } as unknown as SyncSignal;
+  const session = new PairingSession({
+    signal: fake,
+    identity,
+    origin: ORIGIN,
+    onTrusted: async (d) => void trusted.push(d),
+  });
+  const emit = <K extends keyof SignalEvents>(k: K, v: SignalEvents[K]) => handlers[k]!(v as never);
+  session.startInvite();
+  const inviteId = ids[0];
+  emit("invite-created", { inviteId, expiresAt: Date.now() + 60_000 });
+  emit("invite-joined", { inviteId, role: "inviter" });
+  const inject = (payload: unknown) => emit("invite-signal", { inviteId, payload });
+  inject({
+    type: "intro",
+    deviceId: attacker.deviceId,
+    publicKey: attacker.publicKeySpki,
+    name: "Phone",
+    platform,
+    nonce: "n".repeat(22),
+  });
+  await waitFor(() => sent.some((p) => p.type === "tag"));
+  return { session, sent, trusted, inject };
+}
+
+describe("PairingSession against a hostile server", () => {
+  it("rejects our own tag reflected back", async () => {
+    const f = await forged();
+    f.inject(f.sent.find((p) => p.type === "tag"));
+    await waitFor(() => f.session.state.phase !== "verifying");
+    expect(f.session.state).toMatchObject({ phase: "error", code: "mismatch" });
+    f.session.confirm();
+    f.inject({ type: "confirm" });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(f.trusted).toHaveLength(0);
+    f.session.dispose();
+  });
+
+  it.each(["bare", "reflected"])("never completes on a %s confirm", async (kind) => {
+    const hub = new SyncHub();
+    const a = await side(hub, "Laptop");
+    const b = await side(hub, "Phone");
+    const sent: Array<Record<string, unknown>> = [];
+    const send = a.signal.sendInviteSignal.bind(a.signal);
+    a.signal.sendInviteSignal = (i, p) => {
+      sent.push(p as Record<string, unknown>);
+      send(i, p);
+    };
+    a.session.startInvite();
+    await waitFor(() => phase(a) === "showing");
+    const { link } = a.session.state as Extract<PairingState, { phase: "showing" }>;
+    b.session.join(link);
+    await waitFor(() => phase(a) === "confirm" && phase(b) === "confirm");
+    a.session.confirm();
+    const own = sent.find((p) => p.type === "confirm");
+    // b's socket stands in for the server: to A it is indistinguishable from an injected message
+    b.signal.sendInviteSignal(parsePairLink(link)!.inviteId, kind === "bare" ? { type: "confirm" } : own);
+    await waitFor(() => phase(a) !== "confirm");
+    expect(a.session.state).toMatchObject({ phase: "error", code: "mismatch" });
+    expect(a.trusted).toHaveLength(0);
+    stop(a, b);
+  });
+});
+
+describe("PairingSession while the server is unreachable", () => {
+  it("join before the signal is online proceeds once it is", async () => {
+    const hub = new SyncHub();
+    const a = await side(hub, "Laptop");
+    const b = await side(hub, "Phone", undefined, { start: false });
+    a.session.startInvite();
+    await waitFor(() => phase(a) === "showing");
+    b.session.join((a.session.state as Extract<PairingState, { phase: "showing" }>).link);
+    expect(phase(b)).toBe("joining");
+    b.signal.start();
+    await waitFor(() => phase(a) === "confirm" && phase(b) === "confirm");
+    stop(a, b);
+  });
+
+  it("startInvite before the signal is online shows the code once it is", async () => {
+    const hub = new SyncHub();
+    const a = await side(hub, "Laptop", undefined, { start: false });
+    a.session.startInvite();
+    a.signal.start();
+    await waitFor(() => phase(a) === "showing");
+    stop(a);
+  });
+
+  it.each(["join", "startInvite"])("%s gives network if the signal never comes online", async (action) => {
+    const hub = new SyncHub();
+    const a = await side(hub, "Laptop", undefined, { start: false, startTimeoutMs: 30 });
+    if (action === "join") a.session.join(`${"x".repeat(22)}.${"y".repeat(43)}`);
+    else a.session.startInvite();
+    await waitFor(() => phase(a) === "error");
+    expect(a.session.state).toMatchObject({ code: "network" });
+    stop(a);
+  });
+
+  it("gives network if the server never answers", async () => {
+    const hub = new SyncHub();
+    const a = await side(hub, "Laptop", undefined, { startTimeoutMs: 30 });
+    a.signal.createInvite = () => {};
+    a.session.startInvite();
+    await waitFor(() => phase(a) === "error");
+    expect(a.session.state).toMatchObject({ code: "network" });
+    stop(a);
+  });
+
+  it("going offline while trust is being stored still ends in done", async () => {
+    const hub = new SyncHub();
+    let release!: () => void;
+    const delayTrust = new Promise<void>((r) => (release = r));
+    const a = await side(hub, "Laptop", undefined, { delayTrust });
+    const b = await side(hub, "Phone");
+    a.session.startInvite();
+    await waitFor(() => phase(a) === "showing");
+    b.session.join((a.session.state as Extract<PairingState, { phase: "showing" }>).link);
+    await waitFor(() => phase(a) === "confirm" && phase(b) === "confirm");
+    a.session.confirm();
+    b.session.confirm();
+    await waitFor(() => phase(b) === "done");
+    a.signal.stop();
+    release();
+    await waitFor(() => phase(a) === "done");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(a.states.some((s) => s.phase === "error")).toBe(false);
+    stop(a, b);
   });
 });

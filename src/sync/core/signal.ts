@@ -45,7 +45,8 @@ export class SyncSignal {
   private regTimer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
   private attempt = 0;
-  private state: ServerState | null = null;
+  private current: ServerState = "offline";
+  private announced = false;
 
   private readonly opts: SyncSignalOptions;
 
@@ -60,6 +61,10 @@ export class SyncSignal {
     if (!set) this.listeners.set(k, (set = new Set()));
     set.add(fn as Listener);
     return () => void set.delete(fn as Listener);
+  }
+
+  get state(): ServerState {
+    return this.current;
   }
 
   start(): void {
@@ -116,14 +121,15 @@ export class SyncSignal {
   }
 
   private setState(s: ServerState): void {
-    if (this.state === s) return;
-    this.state = s;
+    if (this.announced && this.current === s) return;
+    this.announced = true;
+    this.current = s;
     this.emit("state", s);
   }
 
   /** Only hello/register may go out before `sync-registered`; everything else is dropped. */
   private sendOnline(msg: object): void {
-    if (this.state !== "online" || !this.sock) return;
+    if (this.current !== "online" || !this.sock) return;
     this.sock.send(JSON.stringify(msg));
   }
 
@@ -212,7 +218,7 @@ export class SyncSignal {
         this.setState("online");
         return;
       case "sync-error":
-        if (this.state !== "online" && msg.code === "bad-signature") this.fail(s);
+        if (this.current !== "online" && msg.code === "bad-signature") this.fail(s);
         return;
       case "sync-presence":
         this.emit("presence", msg.online as string[]);

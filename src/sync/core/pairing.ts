@@ -29,6 +29,8 @@ export interface PairingOptions {
   onTrusted: (d: TrustedDevice) => Promise<void>;
   now?: () => number;
   origin: string;
+  /** Max time in creating/joining, including any wait for the server connection (default 15 s). */
+  startTimeoutMs?: number;
 }
 
 type Role = "inviter" | "joiner";
@@ -38,7 +40,7 @@ const OS = ["ios", "android", "macos", "windows", "linux", "chromeos", "other"];
 const BROWSER = ["chrome", "edge", "firefox", "safari", "brave", "samsung", "other"];
 const FORM = ["phone", "tablet", "desktop"];
 const MAX_NAME = 100;
-const TAG_LEN = 43; // 32 bytes, base64url
+const MAC_LEN = 43; // 32 bytes, base64url
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const b64 = (v: unknown, len: number): v is string => typeof v === "string" && v.length === len && B64.test(v);
@@ -62,13 +64,19 @@ function parseIntro(p: Record<string, unknown>): PeerIntro | null {
   };
 }
 
-async function computeTag(secret: string, inviter: PeerIntro, joiner: PeerIntro): Promise<string> {
+/** HMAC over the transcript. `head` names the message kind and the sender's role, so nothing can be reflected. */
+async function transcriptMac(
+  secret: string,
+  head: { by: Role } | { confirm: Role },
+  inviter: PeerIntro,
+  joiner: PeerIntro,
+): Promise<string> {
   const key = await crypto.subtle.importKey("raw", fromB64url(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(canonicalJson({ inviter, joiner })));
-  return toB64url(new Uint8Array(mac));
+  const data = new TextEncoder().encode(canonicalJson({ ...head, inviter, joiner }));
+  return toB64url(new Uint8Array(await crypto.subtle.sign("HMAC", key, data)));
 }
 
-function tagsEqual(a: string, b: string): boolean {
+function macsEqual(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
@@ -90,14 +98,20 @@ export class PairingSession {
   private role: Role | null = null;
   private myIntro: PeerIntro | null = null;
   private peerIntro: PeerIntro | null = null;
-  private myTag: string | null = null;
   private peerTag: string | null = null;
+  private expectedPeerTag: string | null = null;
+  private myConfirmMac: string | null = null;
+  private expectedPeerConfirmMac: string | null = null;
   private verified = false;
   private selfConfirmed = false;
   private peerConfirmed = false;
   private finishing = false;
   private retried = false;
   private expiryTimer: ReturnType<typeof setTimeout> | null = null;
+  private startTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly startTimeoutMs: number;
+  /** The create/join request still waiting for the server connection. */
+  private pendingSend: (() => void) | null = null;
   private queue: Promise<void> = Promise.resolve();
   private epoch = 0;
   private disposed = false;
@@ -108,11 +122,10 @@ export class PairingSession {
     this.onTrusted = opts.onTrusted;
     this.now = opts.now ?? Date.now;
     this.origin = opts.origin;
+    this.startTimeoutMs = opts.startTimeoutMs ?? 15_000;
     const s = this.signal;
     this.unsubs.push(
-      s.on("state", (st) => {
-        if (st !== "online" && this.isActive()) this.fail("network", false);
-      }),
+      s.on("state", (st) => this.enqueue(() => this.onServerState(st))),
       s.on("invite-created", (e) => this.enqueue(() => this.onCreated(e))),
       s.on("invite-joined", (e) => this.enqueue(() => this.onJoined(e))),
       s.on("invite-signal", (e) => this.enqueue(() => this.onPayload(e))),
@@ -137,6 +150,7 @@ export class PairingSession {
     this.reset();
     this.role = "inviter";
     this.setState({ phase: "creating" });
+    this.armStartTimer();
     this.createInvite();
   }
 
@@ -157,15 +171,16 @@ export class PairingSession {
     this.inviteId = parsed.inviteId;
     this.secret = parsed.secret;
     this.setState({ phase: "joining" });
-    this.signal.joinInvite(parsed.inviteId);
+    this.armStartTimer();
+    this.whenOnline(() => this.signal.joinInvite(parsed.inviteId));
   }
 
   confirm(): void {
     const st = this._state;
-    if (st.phase !== "confirm" || this.selfConfirmed || !this.inviteId) return;
+    if (st.phase !== "confirm" || this.selfConfirmed || !this.inviteId || !this.myConfirmMac) return;
     this.selfConfirmed = true;
     this.setState({ phase: "confirm", peer: st.peer, selfConfirmed: true });
-    this.signal.sendInviteSignal(this.inviteId, { type: "confirm" });
+    this.signal.sendInviteSignal(this.inviteId, { type: "confirm", mac: this.myConfirmMac });
     this.enqueue(() => this.tryFinish());
   }
 
@@ -181,6 +196,8 @@ export class PairingSession {
     this.disposed = true;
     this.epoch++;
     this.clearExpiry();
+    this.clearStartTimer();
+    this.pendingSend = null;
     for (const u of this.unsubs) u();
     this.unsubs.length = 0;
     this.listeners.clear();
@@ -201,9 +218,20 @@ export class PairingSession {
     });
   }
 
+  private onServerState(st: SignalEvents["state"]): void {
+    if (st === "online") {
+      const send = this.pendingSend;
+      this.pendingSend = null;
+      send?.();
+    } else if (!this.pendingSend && !this.finishing && this.isActive()) {
+      this.fail("network", false);
+    }
+  }
+
   private onCreated(e: SignalEvents["invite-created"]): void {
     if (e.inviteId !== this.inviteId) return;
     if (this._state.phase === "creating") {
+      this.clearStartTimer();
       this.setState({ phase: "showing", link: buildPairLink(this.origin, e.inviteId, this.secret!), expiresAt: e.expiresAt });
       this.clearExpiry();
       this.expiryTimer = setTimeout(
@@ -224,6 +252,7 @@ export class PairingSession {
     }
     if ((ph !== "showing" && ph !== "joining") || e.role !== this.role) return;
     this.clearExpiry();
+    this.clearStartTimer();
     this.myIntro = {
       deviceId: this.identity.deviceId,
       publicKey: this.identity.publicKeySpki,
@@ -273,20 +302,34 @@ export class PairingSession {
         if ((await deviceIdFromSpki(intro.publicKey).catch(() => null)) !== intro.deviceId) return this.fail("mismatch", true);
         if (this.peerIntro || !this.isActive()) return;
         this.peerIntro = intro;
-        const [inviter, joiner] = this.role === "inviter" ? [this.myIntro!, intro] : [intro, this.myIntro!];
-        this.myTag = await computeTag(this.secret!, inviter, joiner);
+        const role = this.role!;
+        const other: Role = role === "inviter" ? "joiner" : "inviter";
+        const [inviter, joiner] = role === "inviter" ? [this.myIntro!, intro] : [intro, this.myIntro!];
+        const mac = (head: { by: Role } | { confirm: Role }) => transcriptMac(this.secret!, head, inviter, joiner);
+        const [myTag, peerTag, myConfirm, peerConfirm] = await Promise.all([
+          mac({ by: role }),
+          mac({ by: other }),
+          mac({ confirm: role }),
+          mac({ confirm: other }),
+        ]);
         if (!this.isActive()) return;
-        this.signal.sendInviteSignal(e.inviteId, { type: "tag", tag: this.myTag });
+        this.expectedPeerTag = peerTag;
+        this.myConfirmMac = myConfirm;
+        this.expectedPeerConfirmMac = peerConfirm;
+        this.signal.sendInviteSignal(e.inviteId, { type: "tag", tag: myTag });
         return this.checkTags();
       }
       case "tag": {
-        if (!b64(p.tag, TAG_LEN) || this.peerTag !== null) return this.fail("mismatch", true);
+        if (!b64(p.tag, MAC_LEN) || this.peerTag !== null) return this.fail("mismatch", true);
         this.peerTag = p.tag;
         return this.checkTags();
       }
-      case "confirm":
+      case "confirm": {
+        const expected = this.expectedPeerConfirmMac;
+        if (!expected || !b64(p.mac, MAC_LEN) || !macsEqual(expected, p.mac)) return this.fail("mismatch", true);
         this.peerConfirmed = true;
         return this.tryFinish();
+      }
       case "cancel":
         return this.fail("cancelled", true, this.peerIntro?.name);
       default:
@@ -295,8 +338,8 @@ export class PairingSession {
   }
 
   private async checkTags(): Promise<void> {
-    if (this.verified || this.myTag === null || this.peerTag === null || !this.peerIntro) return;
-    if (!tagsEqual(this.myTag, this.peerTag)) return this.fail("mismatch", true);
+    if (this.verified || this.expectedPeerTag === null || this.peerTag === null || !this.peerIntro) return;
+    if (!macsEqual(this.expectedPeerTag, this.peerTag)) return this.fail("mismatch", true);
     this.verified = true;
     this.setState({ phase: "confirm", peer: this.peerIntro, selfConfirmed: this.selfConfirmed });
     await this.tryFinish();
@@ -333,7 +376,30 @@ export class PairingSession {
   private createInvite(): void {
     this.inviteId = randomB64url(16);
     this.secret ??= randomB64url(32);
-    this.signal.createInvite(this.inviteId);
+    const inviteId = this.inviteId;
+    this.whenOnline(() => this.signal.createInvite(inviteId));
+  }
+
+  private whenOnline(send: () => void): void {
+    if (this.signal.state === "online") send();
+    else this.pendingSend = send;
+  }
+
+  private armStartTimer(): void {
+    this.clearStartTimer();
+    this.startTimer = setTimeout(
+      () =>
+        this.enqueue(() => {
+          const ph = this._state.phase;
+          if (ph === "creating" || ph === "joining") this.fail("network", true);
+        }),
+      this.startTimeoutMs,
+    );
+  }
+
+  private clearStartTimer(): void {
+    if (this.startTimer) clearTimeout(this.startTimer);
+    this.startTimer = null;
   }
 
   private isActive(): boolean {
@@ -348,6 +414,8 @@ export class PairingSession {
   private fail(code: PairingErrorCode, close: boolean, peerName?: string): void {
     if (!this.isActive()) return;
     this.clearExpiry();
+    this.clearStartTimer();
+    this.pendingSend = null;
     if (close && this.inviteId) this.signal.closeInvite(this.inviteId);
     this.secret = null;
     this.setState(peerName ? { phase: "error", code, peerName } : { phase: "error", code });
@@ -356,9 +424,12 @@ export class PairingSession {
   private reset(): void {
     this.epoch++;
     this.clearExpiry();
+    this.clearStartTimer();
+    this.pendingSend = null;
     this.inviteId = this.secret = this.role = null;
     this.myIntro = this.peerIntro = null;
-    this.myTag = this.peerTag = null;
+    this.peerTag = this.expectedPeerTag = null;
+    this.myConfirmMac = this.expectedPeerConfirmMac = null;
     this.verified = this.selfConfirmed = this.peerConfirmed = this.finishing = this.retried = false;
   }
 
