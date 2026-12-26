@@ -160,6 +160,44 @@ describe("SyncPeer", () => {
     expect(pa.rttMs).toBe(4);
   });
 
+  it("delivers each side's ICE candidates to the other's PC", async () => {
+    await connect();
+    const [pcA, pcB] = net.pcs;
+    // the fake surfaces one candidate per side before setLocalDescription resolves (like pooled ones)
+    await settle(() => pcA.addedCandidates.length > 0 && pcB.addedCandidates.length > 0);
+    expect(pcB.addedCandidates).toEqual([{ candidate: `candidate:fake ${pcA.id}`, sdpMid: "0", sdpMLineIndex: 0 }]);
+    expect(pcA.addedCandidates).toEqual([{ candidate: `candidate:fake ${pcB.id}`, sdpMid: "0", sdpMLineIndex: 0 }]);
+    // and the description always leads on the wire
+    for (const from of [a.deviceId, b.deviceId]) {
+      const kinds = router.log.filter((m) => m.from === from).map((m) => m.env.body.kind);
+      expect(kinds[0]).toBe(from === a.deviceId ? "offer" : "answer");
+    }
+  });
+
+  it("a presence flap right after a failure waits out the backoff", async () => {
+    await connect();
+    pa.setOnline(false);
+    net.pcs[0].channelPair!.breakLink();
+    await settle(() => pa.state === "idle");
+    const n = net.pcs.length;
+    pa.setOnline(true); // flap back within the 1 s window
+    expect(net.pcs).toHaveLength(n);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(net.pcs).toHaveLength(n);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(net.pcs).toHaveLength(n + 1);
+    await settle(bothConnected);
+
+    // after a clean idle (no recent failure) coming online connects at once
+    pa.setOnline(false);
+    net.pcs[n].channelPair!.breakLink();
+    await settle(() => pa.state === "idle");
+    await vi.advanceTimersByTimeAsync(5000);
+    const m = net.pcs.length;
+    pa.setOnline(true);
+    expect(net.pcs).toHaveLength(m + 1);
+  });
+
   it("only passes verified signals to the peer connection", async () => {
     pa.setOnline(true);
     await settle(() => router.log.some((m) => m.env.body.kind === "offer"));

@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import { classifyPath, isOfferer, nextBackoffMs, openSignal, sealSignal, type SignalBody } from "./peerLogic";
+import { classifyPath, isOfferer, isPrivateAddress, nextBackoffMs, openSignal, sealSignal, type SignalBody } from "./peerLogic";
 import { createIdentity, type Identity, type Platform } from "./identity";
 import type { TrustedDevice } from "./db";
 
@@ -19,10 +19,11 @@ describe("nextBackoffMs", () => {
 });
 
 type Stat = { id: string; type: string; [k: string]: unknown };
-const cand = (id: string, kind: "local" | "remote", candidateType: string): Stat => ({
+const cand = (id: string, kind: "local" | "remote", candidateType: string, address?: string): Stat => ({
   id,
   type: `${kind}-candidate`,
   candidateType,
+  ...(address ? { address } : {}),
 });
 const pair = (id: string, extra: Record<string, unknown> = {}): Stat => ({
   id,
@@ -75,6 +76,30 @@ describe("classifyPath", () => {
     expect(classifyPath(pairWith("p", "srflx", "relay", { selected: true }))).toBe("relay");
   });
 
+  const withAddrs = (l: [string, string], r: [string, string], key = "address"): Stat[] => [
+    pair("p", { selected: true }),
+    { ...cand("p-L", "local", l[0]), [key]: l[1] },
+    { ...cand("p-R", "remote", r[0]), [key]: r[1] },
+  ];
+
+  it("host + prflx on private addresses is lan", () => {
+    expect(classifyPath(withAddrs(["host", "192.168.1.10"], ["prflx", "192.168.1.20"]))).toBe("lan");
+    expect(classifyPath(withAddrs(["host", "192.168.1.10"], ["prflx", "192.168.1.20"], "ip"))).toBe("lan"); // legacy field
+    expect(classifyPath(withAddrs(["host", "3f9c-uuid.local"], ["prflx", "10.1.2.3"]))).toBe("lan"); // mDNS host
+    expect(classifyPath(withAddrs(["prflx", "fe80::1"], ["host", "fd12::5"]))).toBe("lan");
+  });
+
+  it("public or CGNAT addresses are direct", () => {
+    expect(classifyPath(withAddrs(["srflx", "203.0.113.7"], ["host", "192.168.1.20"]))).toBe("direct");
+    expect(classifyPath(withAddrs(["prflx", "100.64.1.2"], ["host", "10.0.0.2"]))).toBe("direct");
+    expect(classifyPath(withAddrs(["srflx", "a.local"], ["prflx", "10.0.0.2"]))).toBe("direct"); // .local only counts on host
+  });
+
+  it("relay with private addresses is still relay", () => {
+    expect(classifyPath(withAddrs(["relay", "10.0.0.1"], ["host", "10.0.0.2"]))).toBe("relay");
+    expect(classifyPath(withAddrs(["host", "10.0.0.1"], ["relay", "192.168.0.2"]))).toBe("relay");
+  });
+
   it("no stats is null", () => {
     expect(classifyPath([])).toBeNull();
   });
@@ -82,6 +107,17 @@ describe("classifyPath", () => {
   it("accepts a one-shot iterator (RTCStatsReport.values())", () => {
     const stats = pairWith("p", "host", "host", { selected: true });
     expect(classifyPath(new Map(stats.map((s) => [s.id, s])).values())).toBe("lan");
+  });
+});
+
+describe("isPrivateAddress", () => {
+  it("knows the private and link-local ranges", () => {
+    for (const a of ["10.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.0.1", "169.254.1.1", "fc00::1", "fd00:1::2", "fe80::1", "FEBF::1"]) {
+      expect(isPrivateAddress(a), a).toBe(true);
+    }
+    for (const a of ["100.64.1.2", "172.15.0.1", "172.32.0.1", "8.8.8.8", "2001:db8::1", "fec0::1", "", "host.local"]) {
+      expect(isPrivateAddress(a), a).toBe(false);
+    }
   });
 });
 

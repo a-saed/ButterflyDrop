@@ -55,6 +55,12 @@ interface Conn {
   pc: RTCPeerConnection;
   dc: Channel | null;
   remoteRequested: boolean;
+  /**
+   * Local ICE gathered before our offer/answer was enqueued. Candidates (pooled ones especially)
+   * can fire before setLocalDescription resolves; sent first, they'd reach a peer with no
+   * connection for this connId yet and be dropped.
+   */
+  iceOut: SignalBody[] | null;
   remoteSet: boolean;
   pendingIce: RTCIceCandidateInit[];
   /** Outgoing signals are sealed and sent strictly in order. */
@@ -87,6 +93,8 @@ export class SyncPeer {
   private online = false;
   private closed = false;
   private attempt = 0;
+  /** When the last attempt/link failed (for presence-flap backoff). */
+  private lastFailureAt: number | null = null;
 
   private retryTimer: Timer | null = null;
   private connectTimer: Timer | null = null;
@@ -135,7 +143,11 @@ export class SyncPeer {
       this.clearRetry();
       return;
     }
-    if (!was && this.offerer && !this.conn && !this.retryTimer) this.connect();
+    if (was || !this.offerer || this.conn || this.retryTimer) return;
+    // A presence flap right after a failure waits out the backoff instead of retrying back-to-back.
+    const recent = this.lastFailureAt !== null && Date.now() - this.lastFailureAt < nextBackoffMs(this.attempt);
+    if (recent) this.scheduleRetry();
+    else this.connect();
   }
 
   /** Feed a `sync-signal` payload from this peer. Verification is serialized so ICE never overtakes its offer. */
@@ -203,6 +215,7 @@ export class SyncPeer {
       pc,
       dc: null,
       remoteRequested: false,
+      iceOut: [],
       remoteSet: false,
       pendingIce: [],
       out: Promise.resolve(),
@@ -215,7 +228,9 @@ export class SyncPeer {
       const candidate = k
         ? { candidate: k.candidate, sdpMid: k.sdpMid, sdpMLineIndex: k.sdpMLineIndex, usernameFragment: k.usernameFragment }
         : null;
-      this.sendBody(c, { kind: "ice", connId: c.id, candidate });
+      const body: SignalBody = { kind: "ice", connId: c.id, candidate };
+      if (c.iceOut) c.iceOut.push(body);
+      else this.sendBody(c, body);
     };
     pc.onconnectionstatechange = () => {
       if (this.conn !== c) return;
@@ -243,7 +258,7 @@ export class SyncPeer {
       if (this.conn !== c) return;
       await c.pc.setLocalDescription(offer);
       if (this.conn !== c) return;
-      this.sendBody(c, { kind: "offer", connId: c.id, sdp: offer.sdp ?? "" });
+      this.sendDescription(c, { kind: "offer", connId: c.id, sdp: offer.sdp ?? "" });
     } catch (err) {
       this.failed(c, "offer", err);
     }
@@ -258,7 +273,7 @@ export class SyncPeer {
       if (this.conn !== c) return;
       await c.pc.setLocalDescription(answer);
       if (this.conn !== c) return;
-      this.sendBody(c, { kind: "answer", connId: c.id, sdp: answer.sdp ?? "" });
+      this.sendDescription(c, { kind: "answer", connId: c.id, sdp: answer.sdp ?? "" });
     } catch (err) {
       this.failed(c, "answer", err);
     }
@@ -320,6 +335,14 @@ export class SyncPeer {
     for (const k of c.pendingIce.splice(0)) c.pc.addIceCandidate(k).catch(() => {});
   }
 
+  /** The description goes out first, then any ICE gathered while it was being set. */
+  private sendDescription(c: Conn, body: SignalBody): void {
+    this.sendBody(c, body);
+    const held = c.iceOut ?? [];
+    c.iceOut = null;
+    for (const ice of held) this.sendBody(c, ice);
+  }
+
   private sendBody(c: Conn, body: SignalBody): void {
     const { identity, remote, signal } = this.opts;
     c.out = c.out
@@ -356,6 +379,7 @@ export class SyncPeer {
     this._rttMs = null;
     this.pingRttMs = null;
     this._state = "idle";
+    if (retry) this.lastFailureAt = Date.now();
     if (retry && !this._protocolMismatch) this.scheduleRetry();
     this.emit();
   }
@@ -389,6 +413,7 @@ export class SyncPeer {
     if (this.conn !== c || this._state === "connected") return;
     this.clearTimer("connectTimer");
     this.attempt = 0;
+    this.lastFailureAt = null;
     this._protocolMismatch = false;
     this.setState("connected");
     void this.readStats(c);

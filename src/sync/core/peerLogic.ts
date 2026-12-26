@@ -37,16 +37,42 @@ export function selectedCandidatePair(stats: Iterable<Stat>): Stat | null {
   );
 }
 
+/** RFC 1918 / link-local IPv4, ULA / link-local IPv6. CGNAT (100.64.0.0/10) is deliberately not private. */
+export function isPrivateAddress(addr: string): boolean {
+  const a = addr.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(a);
+  if (v4) {
+    const [x, y] = [Number(v4[1]), Number(v4[2])];
+    return x === 10 || (x === 172 && y >= 16 && y <= 31) || (x === 192 && y === 168) || (x === 169 && y === 254);
+  }
+  if (!a.includes(":")) return false;
+  return /^f[cd][0-9a-f]{2}:/.test(a) || /^fe[89ab][0-9a-f]:/.test(a);
+}
+
+function candidatePrivate(c: Stat): boolean {
+  const addr = typeof c.address === "string" ? c.address : typeof c.ip === "string" ? c.ip : null;
+  if (!addr) return false;
+  if (addr.toLowerCase().endsWith(".local")) return c.candidateType === "host"; // mDNS-obfuscated host
+  return isPrivateAddress(addr);
+}
+
+/**
+ * relay on either side → relay; otherwise lan if both candidates are host, or both selected
+ * addresses are private/link-local (e.g. host ↔ prflx on the same Wi-Fi); else direct.
+ */
 export function classifyPath(stats: Iterable<Stat>): LinkPath | null {
   const all = [...stats];
   const pair = selectedCandidatePair(all);
   if (!pair) return null;
   const byId = new Map(all.map((s) => [s.id, s]));
-  const local = byId.get(pair.localCandidateId as string)?.candidateType;
-  const remote = byId.get(pair.remoteCandidateId as string)?.candidateType;
-  if (typeof local !== "string" || typeof remote !== "string") return null;
-  if (local === "relay" || remote === "relay") return "relay";
-  if (local === "host" && remote === "host") return "lan";
+  const local = byId.get(pair.localCandidateId as string);
+  const remote = byId.get(pair.remoteCandidateId as string);
+  const lt = local?.candidateType;
+  const rt = remote?.candidateType;
+  if (!local || !remote || typeof lt !== "string" || typeof rt !== "string") return null;
+  if (lt === "relay" || rt === "relay") return "relay";
+  if (lt === "host" && rt === "host") return "lan";
+  if (candidatePrivate(local) && candidatePrivate(remote)) return "lan";
   return "direct";
 }
 
