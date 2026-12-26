@@ -1,12 +1,12 @@
 /**
- * Chat message type carried on the WebRTC data channel alongside file bytes,
- * BDP sync envelopes, and the clipboard message type. Deliberately mirrors
+ * Chat message type carried on the WebRTC data channel alongside file bytes
+ * and the clipboard message type. Deliberately mirrors
  * clipboardMessage.ts so the two features can share handler patterns in
  * useFileTransfer without special-casing.
  *
  * Chat is ephemeral by design: messages live in memory on each peer only.
  * There is no persistence, no replay on reconnect, no server copy. That
- * matches the broader BDP model — nothing you send touches a server.
+ * matches the broader Butterfly Drop model — nothing you send touches a server.
  */
 
 export const CHAT_MESSAGE_TYPE = "chat" as const;

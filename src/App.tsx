@@ -53,27 +53,10 @@ import {
   Send,
   Github,
   RefreshCw,
-  AlertTriangle,
-  Plus,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useDropzone } from "react-dropzone";
 import { useSoundEffects } from "@/hooks/useSoundEffects";
-import { BDPProtocolInfo } from "@/bdp/components/BDPProtocolInfo";
-
-// BDP
-import { useBDP } from "@/bdp/hooks/useBDP";
-import { SyncDashboard } from "@/bdp/components/SyncDashboard";
-import {
-  AddPairDialog,
-  decodeQRPayload,
-  extractBDPParam,
-} from "@/bdp/components/AddPairDialog";
-import { VaultBrowser } from "@/bdp/components/VaultBrowser";
-import { ConflictResolver } from "@/bdp/components/ConflictResolver";
-import { SyncProgress } from "@/bdp/components/SyncProgress";
-import type { PairId } from "@/types/bdp";
-import type { QRPayload } from "@/bdp/components/AddPairDialog";
 import { cn } from "@/lib/utils";
 
 type AppTab = "send" | "sync";
@@ -131,21 +114,18 @@ function AppContent() {
     clearReceivedFiles,
     resetSendState,
     cleanupPeer,
-    registerBDPHandler,
     registerClipboardHandler,
     registerChatHandler,
     formatBytes,
   } = useFileTransfer();
 
   // ── UI state ──────────────────────────────────────────────────────────────
-  const [activeTab, setActiveTab] = useState<AppTab>(() =>
-    new URLSearchParams(window.location.search).get("bdp") ? "sync" : "send",
-  );
+  const [activeTab, setActiveTab] = useState<AppTab>("send");
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [selectedPeerId, setSelectedPeerId] = useState<string | undefined>();
 
   // ── Clipboard send state ──────────────────────────────────────────────────
-  // When the user pastes text while BDP is focused (and not inside an input),
+  // When the user pastes text while Butterfly Drop is focused (and not inside an input),
   // we capture it here (together with the default-target snapshot) and render
   // the preview floater. lastClipboardPeerRef remembers the most recent
   // destination across pastes so the picker defaults sensibly.
@@ -154,36 +134,6 @@ function AppContent() {
     defaultPeerId?: string;
   } | null>(null);
   const lastClipboardPeerRef = useRef<string | null>(null);
-
-  // ── BDP state ─────────────────────────────────────────────────────────────
-  const bdp = useBDP({ getDataChannelForPeer, readyPeers });
-
-  const [autoJoinPayload] = useState<QRPayload | null>(() => {
-    const param = new URLSearchParams(window.location.search).get("bdp");
-    if (!param) return null;
-    try {
-      return decodeQRPayload(extractBDPParam(param));
-    } catch {
-      return null;
-    }
-  });
-  const [addPairOpen, setAddPairOpen] = useState(
-    () => !!new URLSearchParams(window.location.search).get("bdp"),
-  );
-  const [vaultPairId, setVaultPairId] = useState<PairId | null>(null);
-  const [dismissedConflictPairs, setDismissedConflictPairs] = useState<
-    Set<PairId>
-  >(new Set());
-
-  // Strip ?bdp= from URL on mount
-  useEffect(() => {
-    if (!autoJoinPayload) return;
-    const clean =
-      window.location.pathname +
-      window.location.search.replace(/[?&]bdp=[^&]*/g, "").replace(/^&/, "?") +
-      window.location.hash;
-    window.history.replaceState(null, "", clean || window.location.pathname);
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Share Target API intake ───────────────────────────────────────────────
   // When the OS share sheet sends files to Butterfly Drop, the service worker
@@ -225,13 +175,7 @@ function AppContent() {
         },
       );
     })();
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // Register BDP frame handler
-  useEffect(
-    () => registerBDPHandler(bdp.handleFrame),
-    [registerBDPHandler, bdp.handleFrame],
-  );
+  }, []);
 
   // ── Clipboard RECEIVE: toast with Copy button ─────────────────────────────
   // Kept in a ref so the useEffect that registers the handler can depend on
@@ -568,18 +512,6 @@ function AppContent() {
     [pendingClipboard, getDataChannelForPeer, peers],
   );
 
-  const activeConflictPairId = useMemo<PairId | null>(() => {
-    for (const [pairId, state] of bdp.engineStates.entries()) {
-      if (
-        state.phase === "resolving_conflict" &&
-        state.pendingConflicts.length > 0 &&
-        !dismissedConflictPairs.has(pairId)
-      )
-        return pairId;
-    }
-    return null;
-  }, [bdp.engineStates, dismissedConflictPairs]);
-
   // ── Tracking refs ─────────────────────────────────────────────────────────
   const setupPeersRef = useRef<Set<string>>(new Set());
   const toastedPeersRef = useRef<Set<string>>(new Set());
@@ -875,31 +807,6 @@ function AppContent() {
     ? (peers.find((p) => p.id === selectedPeerId)?.name ?? "peer")
     : "";
 
-  // ── BDP counts ────────────────────────────────────────────────────────────
-  const bdpConflictCount = useMemo(
-    () =>
-      [...bdp.engineStates.values()].filter(
-        (s) => s.phase === "resolving_conflict",
-      ).length,
-    [bdp.engineStates],
-  );
-  const bdpSyncingCount = useMemo(
-    () =>
-      [...bdp.engineStates.values()].filter((s) =>
-        ["transferring", "diffing", "delta_sync", "full_sync"].includes(
-          s.phase,
-        ),
-      ).length,
-    [bdp.engineStates],
-  );
-
-  const bdpConflictState = activeConflictPairId
-    ? bdp.engineStates.get(activeConflictPairId)
-    : undefined;
-  const bdpVaultPair = vaultPairId
-    ? (bdp.pairs.find((p) => p.pairId === vaultPairId) ?? null)
-    : null;
-
   // ── Render ────────────────────────────────────────────────────────────────
   return (
     <div className="h-[100dvh] overflow-hidden relative" {...getRootProps()}>
@@ -979,24 +886,8 @@ function AppContent() {
                       : "text-muted-foreground hover:text-foreground/80",
                   )}
                 >
-                  <RefreshCw
-                    className={cn(
-                      "h-3 w-3",
-                      bdpSyncingCount > 0 && "animate-spin",
-                    )}
-                  />
+                  <RefreshCw className="h-3 w-3" />
                   <span>Sync</span>
-                  {bdpConflictCount > 0 && (
-                    <span className="absolute -top-0.5 -right-0.5 h-3.5 w-3.5 flex items-center justify-center rounded-full bg-orange-500 text-[8px] text-white font-bold">
-                      {bdpConflictCount}
-                    </span>
-                  )}
-                  {bdpConflictCount === 0 && bdpSyncingCount > 0 && (
-                    <span className="absolute -top-0.5 -right-0.5 flex h-2 w-2">
-                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75" />
-                      <span className="relative inline-flex rounded-full h-2 w-2 bg-blue-500" />
-                    </span>
-                  )}
                 </button>
               </div>
             </div>
@@ -1227,139 +1118,15 @@ function AppContent() {
           </main>
         )}
 
-        {/* ── Tab: SYNC PAIRS ─────────────────────────────────────────────── */}
+        {/* ── Tab: SYNC (placeholder until Sync v2 UI lands) ─────────────── */}
         {activeTab === "sync" && (
           <main className="flex-1 overflow-y-auto min-h-0">
             <div className="max-w-2xl mx-auto px-4 sm:px-6 py-6">
-              <div className="space-y-4" key="sync-tab-content">
-                {bdp.initError && (
-                <div className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 dark:border-red-900/50 dark:bg-red-900/10 px-3 py-2.5">
-                    <AlertTriangle className="size-4 text-red-500 shrink-0 mt-0.5" />
-                    <p className="text-xs text-red-600 dark:text-red-400">
-                      {bdp.initError.message}
-                    </p>
-                  </div>
-                )}
-
-                <div className="space-y-4" key="sync-progress-list">
-                  {[...bdp.engineStates.entries()]
-                    .filter(([, s]) =>
-                    [
-                      "greeting",
-                      "diffing",
-                      "delta_sync",
-                      "full_sync",
-                      "transferring",
-                      "finalizing",
-                    ].includes(s.phase),
-                  )
-                    .map(([pairId, state]) => (
-                      <SyncProgress key={pairId} state={state} />
-                    ))}
-                </div>
-
-                {activeConflictPairId &&
-                  bdpConflictState?.phase === "resolving_conflict" &&
-                  bdpConflictState.pendingConflicts.length > 0 && (
-                    <ConflictResolver
-                      pairId={activeConflictPairId}
-                      conflicts={bdpConflictState.pendingConflicts}
-                      localDeviceName={bdp.device?.deviceName ?? "This device"}
-                      remoteDeviceName={
-                        bdpConflictState.peerDeviceName ?? "Remote device"
-                      }
-                      onResolve={bdp.resolveConflict}
-                      onAllResolved={() =>
-                        setDismissedConflictPairs((p) => {
-                          const n = new Set(p);
-                          n.add(activeConflictPairId);
-                          return n;
-                        })
-                      }
-                      onDismiss={() =>
-                        setDismissedConflictPairs((p) => {
-                          const n = new Set(p);
-                          n.add(activeConflictPairId);
-                          return n;
-                        })
-                      }
-                    />
-                  )}
-
-                {vaultPairId && bdpVaultPair ? (
-                  <VaultBrowser
-                    key={`vault-${vaultPairId}`}
-                    pairId={vaultPairId}
-                    files={bdp.vaultFiles.get(vaultPairId) ?? []}
-                    folderName={bdpVaultPair.localFolder.name}
-                    onRefresh={() => bdp.refreshVaultFiles(vaultPairId)}
-                    onClose={() => setVaultPairId(null)}
-                  />
-                ) : (
-                  <SyncDashboard
-                    key="sync-dashboard"
-                    pairs={bdp.pairs}
-                    engineStates={bdp.engineStates}
-                    onAddPair={() => setAddPairOpen(true)}
-                    onViewVault={(id) => setVaultPairId(id)}
-                    onDeletePair={async (id) => {
-                      await bdp.deletePair(id);
-                      toast.success("Sync pair removed");
-                    }}
-                    onSyncNow={(id) => {
-                      bdp.triggerSync(id).catch((e) =>
-                        toast.error("Sync failed", {
-                          description: e instanceof Error ? e.message : String(e),
-                        }),
-                      );
-                    }}
-                  />
-                )}
-
-                {bdp.pairs.length > 0 && !vaultPairId && (
-                  <div className="flex justify-center">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => setAddPairOpen(true)}
-                      className="gap-2"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      Add another pair
-                    </Button>
-                  </div>
-                )}
-
-                {/* BDP Protocol info — collapsible, always at the bottom */}
-                <BDPProtocolInfo />
-              </div>
+              <div data-testid="sync-placeholder" />
             </div>
           </main>
         )}
       </div>
-
-      {/* Add Pair Dialog */}
-      <AddPairDialog
-        open={addPairOpen}
-        onOpenChange={(v) => {
-          setAddPairOpen(v);
-          if (!v) {
-            /* autoJoinPayload cleared already */
-          }
-        }}
-        device={bdp.device}
-        readyPeers={readyPeers}
-        sessionId={session.session?.id ?? ""}
-        joinSession={joinSession}
-        autoJoinPayload={autoJoinPayload}
-        onCreatePair={async (opts) => {
-          const pair = await bdp.createPair(opts);
-          toast.success(`Sync pair "${opts.folderName}" created`, {
-            icon: "🔗",
-          });
-          return pair;
-        }}
-      />
 
       {/* Chat panel — slides in from the side */}
       {chatOpen && (
@@ -1375,7 +1142,7 @@ function AppContent() {
         />
       )}
 
-      {/* Clipboard send preview — appears when user pastes while BDP focused */}
+      {/* Clipboard send preview — appears when user pastes while the app is focused */}
       {pendingClipboard && clipboardTargetPeers.length > 0 && (
         <ClipboardPastePreview
           content={pendingClipboard.text}

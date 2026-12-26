@@ -1,10 +1,5 @@
 import { WebSocketServer, WebSocket } from "ws";
 import { createServer, type IncomingMessage, type ServerResponse } from "http";
-import {
-  handleBDPRelayRequest,
-  getBDPRelayStats,
-  configureRelay,
-} from "./bdpRelay.js";
 import type {
   SignalingMessage,
   Session,
@@ -46,9 +41,6 @@ if (NODE_ENV === "production" && !process.env.ALLOWED_ORIGINS) {
 }
 
 console.log(`[CORS] Allowed origins: ${ALLOWED_ORIGINS.join(", ")}`);
-
-// Wire allowed origins into the BDP relay so it enforces CORS correctly
-configureRelay({ allowedOrigins: ALLOWED_ORIGINS });
 
 // In-memory session storage
 const sessions = new Map<string, Session>();
@@ -542,7 +534,7 @@ function handleMessage(ws: WebSocket, message: SignalingMessage) {
   }
 }
 
-// Create HTTP server for health checks + BDP relay
+// Create HTTP server for health checks
 // ── Cloudflare TURN credentials cache ────────────────────────────────────────
 // Short-lived credentials from Cloudflare's Realtime TURN service. The server
 // caches them for most of their TTL (we request 24h, serve for 23h) to avoid
@@ -605,10 +597,6 @@ async function fetchCloudflareTurnCreds(): Promise<CachedTurnCreds | null> {
 }
 
 const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
-  // ── BDP Delta Relay routes (Touch Point 3) ────────────────────────────────
-  // Must be checked BEFORE the health-check handler so /bdp/* paths are caught.
-  if (handleBDPRelayRequest(req, res)) return;
-
   // ── TURN credentials endpoint ─────────────────────────────────────────────
   // Returns fresh short-lived Cloudflare TURN credentials. Client fetches this
   // on startup and uses the returned iceServers in RTCPeerConnection.
@@ -647,7 +635,6 @@ const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse
 
   // ── Health check endpoint ─────────────────────────────────────────────────
   if (req.url === "/" || req.url === "/health") {
-    const relayStats = getBDPRelayStats();
     res.writeHead(200, {
       "Content-Type": "application/json",
       "Access-Control-Allow-Origin": "*",
@@ -661,11 +648,6 @@ const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse
         activeSessions: sessions.size,
         environment: NODE_ENV,
         timestamp: new Date().toISOString(),
-        bdpRelay: {
-          totalPairs: relayStats.totalPairs,
-          totalEnvelopes: relayStats.totalEnvelopes,
-          oldestEnvelopeAgeMs: relayStats.oldestEnvelopeAge,
-        },
       }),
     );
     return;

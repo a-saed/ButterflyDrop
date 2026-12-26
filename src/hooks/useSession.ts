@@ -2,7 +2,6 @@ import { useEffect, useRef } from "react";
 import { useSession as useSessionContext } from "@/contexts/SessionContext";
 import {
   getSessionIdFromUrl,
-  getSessionIdFromBdpParam,
   createShareableUrl,
 } from "@/lib/sessionUtils";
 
@@ -22,11 +21,7 @@ export function useSession() {
       return;
     }
 
-    // Prefer hash (#session=...), then ?bdp= (BDP join link) so joiner lands in correct room
-    let sessionId = getSessionIdFromUrl();
-    if (!sessionId) {
-      sessionId = getSessionIdFromBdpParam();
-    }
+    const sessionId = getSessionIdFromUrl();
 
     if (sessionId && !sessionContext.session) {
       hasProcessedInitialUrlRef.current = true;

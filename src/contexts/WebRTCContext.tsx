@@ -27,7 +27,7 @@ const WebRTCContext = createContext<WebRTCContextValue | undefined>(undefined);
  * Any component or hook that needs WebRTC capabilities should
  * call useWebRTCContext() instead of calling useWebRTC() directly.
  *
- * Calling useWebRTC() in multiple places (e.g. AppContent + useFolderSync)
+ * Calling useWebRTC() in multiple places (e.g. AppContent + another hook)
  * creates independent hook instances, each with their own WebSocket connection
  * to the signaling server, their own hasInitializedRef, and their own peer-ID
  * registration — leading to duplicate connections and render-loop bugs.

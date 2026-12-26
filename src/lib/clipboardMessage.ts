@@ -90,7 +90,7 @@ export function extractImagesFromClipboardEvent(
 /**
  * Pull EVERY file (image or otherwise) from a native ClipboardEvent. Used so
  * that a user who selected multiple files in their OS file manager and
- * copied + pasted into BDP gets them all forwarded in one go.
+ * copied + pasted into Butterfly Drop gets them all forwarded in one go.
  */
 export function extractFilesFromClipboardEvent(event: ClipboardEvent): File[] {
   const items = event.clipboardData?.items;

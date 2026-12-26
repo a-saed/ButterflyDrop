@@ -128,25 +128,6 @@ export function useFileTransfer() {
   const receiversRef = useRef<Map<string, ReceiverState>>(new Map());
 
   /**
-   * Per-peer sync control message handlers.
-   * useFolderSync registers a handler here so it can receive sync-manifest /
-   * sync-ack / sync-done messages that arrive on the shared data channel.
-   */
-  const syncHandlersRef = useRef<
-    Map<string, (msg: Record<string, unknown>) => void>
-  >(new Map());
-
-  /**
-   * Global BDP frame handler — set once by useBDP via registerBDPHandler().
-   * Receives the raw DataChannel message (string or ArrayBuffer) BEFORE the
-   * legacy protocol parser runs. If the handler returns true the message is
-   * a BDP frame and has been consumed; the legacy path is skipped.
-   */
-  const bdpHandlerRef = useRef<
-    ((peerId: string, raw: string | ArrayBuffer) => boolean) | null
-  >(null);
-
-  /**
    * Handler for incoming clipboard messages. Set once by App.tsx via
    * registerClipboardHandler() so the toast is defined in the UI layer.
    */
@@ -360,16 +341,6 @@ export function useFileTransfer() {
   const handleMessage = useCallback(
     async (peerId: string, peerName: string, event: MessageEvent) => {
       try {
-        // ── BDP fast path ────────────────────────────────────────────────────
-        // BDP frames (both string control frames and binary chunk frames) are
-        // intercepted here before any legacy protocol parsing.  The handler
-        // returns true when it consumed the message so we skip the rest.
-        const bdpHandler = bdpHandlerRef.current;
-        if (bdpHandler) {
-          const raw = event.data as string | ArrayBuffer;
-          if (bdpHandler(peerId, raw)) return;
-        }
-
         // Handle JSON messages
         if (typeof event.data === "string") {
           const message: TransferMessage = JSON.parse(event.data);
@@ -431,21 +402,6 @@ export function useFileTransfer() {
                 `💬 Queuing chat message from ${peerId} (no handler yet)`,
               );
               pendingChatMessagesRef.current.push({ peerId, message });
-            }
-            return;
-          }
-
-          // ── Sync control messages ──────────────────────────────────────────
-          // These are thin JSON envelopes used by useFolderSync to coordinate a
-          // sync session.  They don't carry file bytes so they're handled here
-          // and forwarded to whoever registered a handler for this peer.
-          if (
-            typeof message.type === "string" &&
-            message.type.startsWith("sync-")
-          ) {
-            const handler = syncHandlersRef.current.get(peerId);
-            if (handler) {
-              handler(message as unknown as Record<string, unknown>);
             }
             return;
           }
@@ -755,8 +711,8 @@ export function useFileTransfer() {
 
       setupChannelsRef.current.add(peerId);
 
-      // Replay queued messages after the current effect batch so BDP session
-      // lifecycle has run (otherwise bdpHandler would drop BDP frames for unknown peer)
+      // Replay queued messages after the current effect batch so the
+      // receiver/handler registration effects have run
       if (queuedMessages.length > 0) {
         const replay = () => {
           queuedMessages.forEach((event) => {
@@ -1037,30 +993,7 @@ export function useFileTransfer() {
       close.channel.removeEventListener("close", close.listener);
       closeListenersRef.current.delete(peerId);
     }
-    syncHandlersRef.current.delete(peerId);
   }, [abortReceive]);
-
-  /**
-   * Registers a global BDP frame handler.
-   *
-   * The handler receives the raw DataChannel message (string or ArrayBuffer)
-   * and the peerId it came from. It must return true if the message was a BDP
-   * frame (consumed), false to let the legacy protocol process it normally.
-   *
-   * Called once from App.tsx after useBDP is initialised.
-   * Returns an unregister function for cleanup.
-   */
-  const registerBDPHandler = useCallback(
-    (
-      handler: (peerId: string, raw: string | ArrayBuffer) => boolean,
-    ): (() => void) => {
-      bdpHandlerRef.current = handler;
-      return () => {
-        bdpHandlerRef.current = null;
-      };
-    },
-    [],
-  );
 
   /**
    * Register a handler for incoming clipboard messages. The handler receives
@@ -1141,24 +1074,6 @@ export function useFileTransfer() {
     [],
   );
 
-  /**
-   * Register a handler for sync control messages (sync-manifest, sync-ack, sync-done)
-   * arriving on the data channel for a given peer.
-   * Returns an unregister function — call it in a cleanup effect.
-   */
-  const registerSyncHandler = useCallback(
-    (
-      peerId: string,
-      handler: (msg: Record<string, unknown>) => void,
-    ): (() => void) => {
-      syncHandlersRef.current.set(peerId, handler);
-      return () => {
-        syncHandlersRef.current.delete(peerId);
-      };
-    },
-    [],
-  );
-
   return {
     ...state,
     sendFiles,
@@ -1168,8 +1083,6 @@ export function useFileTransfer() {
     clearReceivedFiles,
     resetSendState,
     cleanupPeer,
-    registerSyncHandler,
-    registerBDPHandler,
     registerClipboardHandler,
     registerChatHandler,
     formatBytes,

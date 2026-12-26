@@ -11,6 +11,16 @@ if (!document.documentElement.classList.contains('dark') && !localStorage.getIte
   document.documentElement.classList.add('dark')
 }
 
+// One-shot cleanup of the removed BDP v1 database.
+try {
+  if (!localStorage.getItem('bdp-v1-cleared')) {
+    indexedDB.deleteDatabase('bdp-v1')
+    localStorage.setItem('bdp-v1-cleared', '1')
+  }
+} catch {
+  // Storage unavailable — nothing to clean.
+}
+
 // ─── Service worker: actually pick up new builds ─────────────────────────────
 // The generated sw.js uses skipWaiting + clientsClaim, so a new worker takes
 // control as soon as it is fetched — but the page keeps executing the bundle it
