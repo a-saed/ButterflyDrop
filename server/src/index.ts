@@ -1,5 +1,6 @@
 import { WebSocketServer, WebSocket } from "ws";
 import { createServer, type IncomingMessage, type ServerResponse } from "http";
+import { SyncHub, type HubConn } from "./sync/hub.js";
 import type {
   SignalingMessage,
   Session,
@@ -41,6 +42,9 @@ if (NODE_ENV === "production" && !process.env.ALLOWED_ORIGINS) {
 }
 
 console.log(`[CORS] Allowed origins: ${ALLOWED_ORIGINS.join(", ")}`);
+
+// Sync v2 hub (device presence, mutual-trust signaling, pairing invites)
+const syncHub = new SyncHub();
 
 // In-memory session storage
 const sessions = new Map<string, Session>();
@@ -646,6 +650,7 @@ const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse
         version: "1.0.0",
         uptime: process.uptime(),
         activeSessions: sessions.size,
+        sync: syncHub.stats(),
         environment: NODE_ENV,
         timestamp: new Date().toISOString(),
       }),
@@ -663,6 +668,7 @@ const wss = new WebSocketServer({
   server: httpServer,
   perMessageDeflate: false, // Disable for better performance
   clientTracking: true,
+  maxPayload: 64 * 1024,
 });
 
 // Start HTTP server on all interfaces (0.0.0.0) for LAN access
@@ -680,9 +686,22 @@ wss.on("connection", (ws: WebSocket, req: IncomingMessage) => {
   const clientIp = req.socket.remoteAddress;
   console.log(`New WebSocket connection from ${clientIp}`);
 
+  const hubConn: HubConn = {
+    send: (msg) => {
+      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+    },
+    close: (code, reason) => ws.close(code, reason),
+  };
+  syncHub.attach(hubConn);
+
   ws.on("message", (data: Buffer) => {
     try {
       const message: SignalingMessage = JSON.parse(data.toString());
+      if (typeof message?.type === "string" && message.type.startsWith("sync-")) {
+        // Sync payloads are deliberately not logged.
+        void syncHub.handle(hubConn, message as never);
+        return;
+      }
       handleMessage(ws, message);
     } catch (error: unknown) {
       console.error("Failed to parse message:", error);
@@ -698,6 +717,7 @@ wss.on("connection", (ws: WebSocket, req: IncomingMessage) => {
 
   ws.on("close", () => {
     console.log(`WebSocket connection closed from ${clientIp}`);
+    syncHub.detach(hubConn);
     // Clean up sessions where this connection was a peer
     for (const [sessionId, session] of sessions.entries()) {
       if (!session.peers) continue;
