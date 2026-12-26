@@ -1,0 +1,379 @@
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+// The real config module touches `window`/`fetch` at import time; SyncPeer tests always inject createPc.
+vi.mock("@/lib/webrtc/config", () => ({
+  createPeerConnection: () => {
+    throw new Error("tests must inject createPc");
+  },
+}));
+
+import { SyncPeer } from "./peer";
+import { createIdentity, type Identity, type Platform } from "./identity";
+import type { TrustedDevice } from "./db";
+import type { SyncSignal } from "./signal";
+import { createFakeRtcNetwork, statsFor, type FakeRtcNetwork } from "../testing/fakePeerConnection";
+import { encodePieces, KIND_CHUNK, KIND_CONTROL, PROTOCOL_VERSION } from "../engine/frames";
+
+const platform: Platform = { os: "linux", browser: "chrome", form: "desktop" };
+const realImmediate = setImmediate;
+const realNow = performance.now.bind(performance);
+
+/**
+ * Run fake timers that are due now plus real WebCrypto work (it resolves off the fake clock),
+ * without advancing fake time. With a condition: until it holds (≤ 3 s real time). Without:
+ * for 25 ms real time, enough for any pending sign/verify to land.
+ */
+async function settle(cond?: () => boolean): Promise<void> {
+  const end = realNow() + (cond ? 3000 : 25);
+  while (realNow() < end) {
+    if (cond?.()) return;
+    await vi.advanceTimersByTimeAsync(0);
+    await new Promise<void>((r) => realImmediate(r));
+  }
+  if (cond && !cond()) throw new Error("settle: condition not met");
+}
+
+const trusted = (i: Identity): TrustedDevice => ({
+  deviceId: i.deviceId,
+  publicKeySpki: i.publicKeySpki,
+  name: i.name,
+  platform,
+  trustedAt: 0,
+  lastSeenAt: null,
+});
+
+interface Routed {
+  from: string;
+  to: string;
+  env: { body: { kind: string; connId: string } };
+}
+
+function makeRouter() {
+  const peers = new Map<string, SyncPeer>();
+  const log: Routed[] = [];
+  let drop: ((m: Routed) => boolean) | null = null;
+  const held: Routed[] = [];
+  const deliver = (m: Routed) => queueMicrotask(() => void peers.get(m.to)?.handleSignal(m.env));
+  return {
+    peers,
+    log,
+    held,
+    setDrop(fn: ((m: Routed) => boolean) | null) {
+      drop = fn;
+    },
+    deliver,
+    signal(from: string): SyncSignal {
+      return {
+        sendSignal(to: string, payload: unknown) {
+          const m: Routed = { from, to, env: JSON.parse(JSON.stringify(payload)) };
+          log.push(m);
+          if (drop?.(m)) held.push(m);
+          else deliver(m);
+        },
+      } as unknown as SyncSignal;
+    },
+  };
+}
+
+describe("SyncPeer", () => {
+  let a: Identity; // offerer (smaller deviceId)
+  let b: Identity;
+  beforeAll(async () => {
+    const ids = await Promise.all([createIdentity("A", platform), createIdentity("B", platform)]);
+    ids.sort((x, y) => (x.deviceId < y.deviceId ? -1 : 1));
+    [a, b] = ids;
+  });
+
+  let net: FakeRtcNetwork;
+  let router: ReturnType<typeof makeRouter>;
+  let pa: SyncPeer;
+  let pb: SyncPeer;
+  let framesA: Record<string, unknown>[];
+  let framesB: Record<string, unknown>[];
+  let chunksB: [number, Uint8Array][];
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    net = createFakeRtcNetwork();
+    router = makeRouter();
+    framesA = [];
+    framesB = [];
+    chunksB = [];
+    pa = new SyncPeer({
+      identity: a,
+      remote: trusted(b),
+      signal: router.signal(a.deviceId),
+      createPc: net.createPc,
+      onFrame: (f) => framesA.push(f),
+    });
+    pb = new SyncPeer({
+      identity: b,
+      remote: trusted(a),
+      signal: router.signal(b.deviceId),
+      createPc: net.createPc,
+      onFrame: (f) => framesB.push(f),
+      onChunk: (s, p) => chunksB.push([s, p]),
+    });
+    router.peers.set(a.deviceId, pa);
+    router.peers.set(b.deviceId, pb);
+  });
+
+  afterEach(() => {
+    pa.close();
+    pb.close();
+    vi.useRealTimers();
+  });
+
+  const bothConnected = () => pa.state === "connected" && pb.state === "connected";
+  async function connect() {
+    pa.setOnline(true);
+    pb.setOnline(true);
+    await settle(bothConnected);
+  }
+
+  it("connects and exchanges a control frame", async () => {
+    let changes = 0;
+    pa.onChange(() => changes++);
+    await connect();
+    expect(changes).toBeGreaterThan(0);
+    expect(net.pcs).toHaveLength(2);
+    expect(net.pcs[0].dataChannelLabels).toEqual(["sync"]);
+
+    pa.sendControl({ t: "HELLO", n: 1 });
+    const big = "x".repeat(150_000); // spans three pieces
+    pa.sendControl({ t: "BIG", s: big });
+    await settle(() => framesB.length === 2);
+    expect(framesB).toEqual([{ t: "HELLO", n: 1 }, { t: "BIG", s: big }]);
+
+    pb.sendControl({ t: "BACK" });
+    await settle(() => framesA.length === 1);
+    expect(framesA).toEqual([{ t: "BACK" }]);
+
+    for (const piece of encodePieces(KIND_CHUNK, 7, new Uint8Array([1, 2, 3]))) pa.channel!.send(piece);
+    await settle(() => chunksB.length === 1);
+    expect(chunksB[0][0]).toBe(7);
+    expect([...chunksB[0][1]]).toEqual([1, 2, 3]);
+
+    // default fake stats: host/host, 4 ms
+    await settle(() => pa.path !== null);
+    expect(pa.path).toBe("lan");
+    expect(pa.rttMs).toBe(4);
+  });
+
+  it("only passes verified signals to the peer connection", async () => {
+    pa.setOnline(true);
+    await settle(() => router.log.some((m) => m.env.body.kind === "offer"));
+    const offer = router.log.find((m) => m.env.body.kind === "offer")!;
+    const fresh = makeRouter();
+    const net2 = createFakeRtcNetwork();
+    const other = new SyncPeer({
+      identity: b,
+      remote: trusted(a),
+      signal: fresh.signal(b.deviceId),
+      createPc: net2.createPc,
+      onFrame: () => {},
+    });
+    const tampered = JSON.parse(JSON.stringify(offer.env));
+    tampered.body.connId = "forged";
+    await other.handleSignal(tampered);
+    await other.handleSignal({ body: offer.env.body });
+    await other.handleSignal("junk");
+    expect(net2.pcs).toHaveLength(0);
+    expect(other.state).toBe("idle");
+    await other.handleSignal(offer.env);
+    expect(net2.pcs).toHaveLength(1);
+    other.close();
+  });
+
+  it("ignores signals for a stale connId", async () => {
+    await connect();
+    const firstOffer = router.log.find((m) => m.env.body.kind === "offer")!;
+    const firstAnswer = router.log.find((m) => m.env.body.kind === "answer")!;
+    const firstIce = router.log.filter((m) => m.env.body.kind === "ice");
+    expect(firstIce.length).toBeGreaterThan(0);
+
+    // Break the link; hold the answerer's next answer so the offerer sits in "connecting".
+    router.setDrop((m) => m.env.body.kind === "answer");
+    net.pcs[0].channelPair!.breakLink();
+    await settle(() => pa.state === "idle" && pb.state === "idle");
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle(() => router.held.length === 1);
+    expect(pa.state).toBe("connecting");
+    const pcCount = net.pcs.length;
+
+    // A replayed answer from the old connection must not touch the new PC.
+    router.deliver(firstAnswer);
+    for (const m of firstIce) router.deliver(m);
+    await settle();
+    expect(pa.state).toBe("connecting");
+    expect(net.pcs[pcCount - 2].remoteDescription).toBeNull();
+
+    router.setDrop(null);
+    router.deliver(router.held[0]);
+    await settle(bothConnected);
+    const channelA = pa.channel;
+    const channelB = pb.channel;
+
+    // A replayed old offer must not make the answerer replace its live PC.
+    router.deliver(firstOffer);
+    router.deliver(firstAnswer);
+    for (const m of firstIce) router.deliver(m);
+    await settle();
+    expect(net.pcs).toHaveLength(pcCount);
+    expect(bothConnected()).toBe(true);
+    expect(pa.channel).toBe(channelA);
+    expect(pb.channel).toBe(channelB);
+  });
+
+  it("retries with backoff after the link breaks", async () => {
+    await connect();
+    net.pcs[0].channelPair!.breakLink();
+    await settle(() => pa.state === "idle");
+    const t0 = Date.now();
+    expect(net.pcs).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(net.pcs).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(net.pcs).toHaveLength(3);
+    await settle(bothConnected);
+
+    // attempt resets on connected; now make every connection fail and watch the delays grow.
+    net.failConnections = true;
+    const created: number[] = [];
+    net.onCreate = () => created.push(Date.now() - t0);
+    net.pcs[2].fail();
+    await settle(() => pa.state === "idle");
+    // each attempt creates the offerer's PC, then the answerer's, then both fail
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle(() => pa.state === "idle" && created.length === 2);
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(created).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    await settle(() => pa.state === "idle" && created.length === 4);
+    await vi.advanceTimersByTimeAsync(4000);
+    await settle(() => created.length === 6);
+    const offererStarts = created.filter((_, i) => i % 2 === 0);
+    const gaps = offererStarts.slice(1).map((t, i) => t - offererStarts[i]);
+    expect(gaps).toEqual([2000, 4000]);
+    expect(pb.state).not.toBe("connected");
+  });
+
+  it("keepalive tears down after 15 s without PONG", async () => {
+    await connect();
+    // B goes silent: nothing it sends reaches A.
+    vi.spyOn(pb.channel!, "send").mockImplementation(() => {});
+    const start = Date.now();
+    await vi.advanceTimersByTimeAsync(20_000 + 15_000 - 1);
+    expect(Date.now() - start).toBe(34_999);
+    expect(pa.state).toBe("connected");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(pa.state).toBe("idle");
+  });
+
+  it("keepalive keeps a healthy link up", async () => {
+    await connect();
+    const channel = pa.channel;
+    for (let i = 0; i < 12; i++) {
+      await vi.advanceTimersByTimeAsync(10_000);
+      await settle();
+    }
+    expect(bothConnected()).toBe(true);
+    expect(pa.channel).toBe(channel);
+    expect(framesA).toEqual([]); // PING/PONG never reach onFrame
+    expect(framesB).toEqual([]);
+  });
+
+  it("re-reads path every 10 s while connected", async () => {
+    await connect();
+    await settle(() => pa.path === "lan");
+    net.pcs[0].stats = statsFor("relay", "srflx", 0.08);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await settle(() => pa.path === "relay");
+    expect(pa.rttMs).toBe(80);
+  });
+
+  it("setOnline(false) keeps an open channel", async () => {
+    await connect();
+    const channel = pa.channel;
+    pa.setOnline(false);
+    pb.setOnline(false);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await settle();
+    expect(bothConnected()).toBe(true);
+    expect(pa.channel).toBe(channel);
+
+    // …but cancels retries once the link does drop.
+    const n = net.pcs.length;
+    net.pcs[0].channelPair!.breakLink();
+    await settle(() => pa.state === "idle");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(net.pcs).toHaveLength(n);
+    pa.setOnline(true);
+    pb.setOnline(true);
+    await settle(bothConnected);
+  });
+
+  it("tears down and retries on malformed peer data", async () => {
+    await connect();
+    pb.channel!.send(new Uint8Array([PROTOCOL_VERSION, KIND_CONTROL, 0]).buffer); // shorter than header
+    await settle(() => pa.state === "idle");
+    expect(pa.protocolMismatch).toBe(false);
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle(bothConnected);
+  });
+
+  it("stops without retry on a protocol version mismatch", async () => {
+    await connect();
+    const frame = new Uint8Array(encodePieces(KIND_CONTROL, 0, new TextEncoder().encode('{"t":"X"}'))[0]);
+    frame[0] = PROTOCOL_VERSION + 1;
+    pb.channel!.send(frame.buffer);
+    await settle(() => pa.state === "idle" && pb.state === "idle");
+    expect(pa.protocolMismatch).toBe(true);
+    expect(pb.protocolMismatch).toBe(true); // learned from BYE {reason:"protocol"}
+    const n = net.pcs.length;
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(net.pcs).toHaveLength(n);
+    expect(pa.state).toBe("idle");
+  });
+
+  it("sendControl throws when not connected", () => {
+    expect(() => pa.sendControl({ t: "X" })).toThrow();
+  });
+
+  it("surfaces send() exceptions", async () => {
+    await connect();
+    vi.spyOn(pa.channel!, "send").mockImplementation(() => {
+      throw new Error("boom");
+    });
+    expect(() => pa.sendControl({ t: "X" })).toThrow("boom");
+  });
+
+  it("close() is idempotent and leaves no timers behind", async () => {
+    await connect();
+    pa.close();
+    pa.close();
+    await settle(() => pb.state === "idle");
+    pb.close();
+    await settle();
+    expect(pa.state).toBe("idle");
+    expect(pa.channel).toBeNull();
+    expect(net.pcs.every((pc) => pc.connectionState === "closed")).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+    // signals and presence after close are ignored
+    pa.setOnline(true);
+    for (const m of router.log) await pb.handleSignal(m.env);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(net.pcs).toHaveLength(2);
+  });
+
+  it("gives up a connection attempt that never completes", async () => {
+    router.setDrop(() => true); // signaling black hole
+    pa.setOnline(true);
+    await settle(() => pa.state === "connecting");
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(pa.state).toBe("idle");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(pa.state).toBe("connecting");
+    expect(net.pcs).toHaveLength(2);
+  });
+});
