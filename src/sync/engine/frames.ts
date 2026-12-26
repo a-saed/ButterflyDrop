@@ -79,35 +79,57 @@ export function decodeHeader(buf: ArrayBuffer): Header & { payload: Uint8Array }
   };
 }
 
-interface Partial {
+interface PartialMessage {
   count: number;
   next: number;
   parts: Uint8Array[];
   size: number;
 }
 
+export interface ReassemblerOptions {
+  maxMessageBytes?: number;
+  maxPartials?: number;
+}
+
 export class Reassembler {
-  private partials = new Map<string, Partial>();
+  private partials = new Map<string, PartialMessage>();
+  private maxMessageBytes: number;
+  private maxPartials: number;
+
+  constructor(opts: ReassemblerOptions = {}) {
+    this.maxMessageBytes = opts.maxMessageBytes ?? 16 * 1024 * 1024;
+    this.maxPartials = opts.maxPartials ?? 64;
+  }
+
+  clear(): void {
+    this.partials.clear();
+  }
 
   push(buf: ArrayBuffer): { kind: number; streamId: number; payload: Uint8Array } | null {
     const h = decodeHeader(buf);
-    if (h.pieceCount < 1 || h.pieceIndex >= h.pieceCount) throw new FrameError("Bad piece numbering");
+    const key = `${h.kind}:${h.streamId}`;
+    const fail = (msg: string): never => {
+      this.partials.delete(key);
+      throw new FrameError(msg);
+    };
+    if (h.payload.length > MAX_PAYLOAD) fail("Piece payload too large");
+    if (h.pieceCount < 1 || h.pieceIndex >= h.pieceCount) fail("Bad piece numbering");
     if (h.pieceCount === 1) {
-      if (this.partials.has(`${h.kind}:${h.streamId}`)) throw new FrameError("Stream restarted mid-message");
+      if (this.partials.has(key)) fail("Stream restarted mid-message");
       return { kind: h.kind, streamId: h.streamId, payload: h.payload };
     }
-    const key = `${h.kind}:${h.streamId}`;
     let p = this.partials.get(key);
     if (!p) {
-      if (h.pieceIndex !== 0) throw new FrameError("Message started mid-way");
+      if (h.pieceIndex !== 0) fail("Message started mid-way");
+      // Smallest possible size of a message with this many pieces.
+      if ((h.pieceCount - 1) * MAX_PAYLOAD >= this.maxMessageBytes) fail("Message too large");
+      if (this.partials.size >= this.maxPartials) fail("Too many messages in flight");
       p = { count: h.pieceCount, next: 0, parts: [], size: 0 };
       this.partials.set(key, p);
     }
-    if (h.pieceCount !== p.count) throw new FrameError("Piece count changed");
-    if (h.pieceIndex !== p.next) {
-      this.partials.delete(key);
-      throw new FrameError("Piece out of order");
-    }
+    if (h.pieceCount !== p.count) fail("Piece count changed");
+    if (h.pieceIndex !== p.next) fail("Piece out of order");
+    if (p.size + h.payload.length > this.maxMessageBytes) fail("Message too large");
     p.parts.push(h.payload);
     p.size += h.payload.length;
     p.next++;

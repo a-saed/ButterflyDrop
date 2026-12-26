@@ -1,4 +1,4 @@
-// Keep byte-identical with server/src/sync/canonical.ts (cross-tested).
+// Keep byte-identical with the other copy: src/sync/core/canonical.ts ↔ server/src/sync/canonical.ts (cross-tested).
 export function canonicalJson(v: unknown): string {
   if (v === null) return "null";
   switch (typeof v) {

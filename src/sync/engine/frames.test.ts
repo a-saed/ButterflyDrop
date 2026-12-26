@@ -93,4 +93,68 @@ describe("Reassembler", () => {
     expect(() => decodeControl(new TextEncoder().encode("nope"))).toThrow(FrameError);
     expect(() => decodeControl(new TextEncoder().encode('{"x":1}'))).toThrow(FrameError);
   });
+
+  describe("memory bounds", () => {
+    const raw = (streamId: number, i: number, count: number, len: number, kind = KIND_CHUNK) => {
+      const u = new Uint8Array(HEADER_SIZE + len);
+      u.set(encodeHeader({ version: 2, kind, streamId, pieceIndex: i, pieceCount: count }));
+      return ab(u);
+    };
+    const fresh = (r: Reassembler, streamId: number) => {
+      const m = r.push(encodePieces(KIND_CHUNK, streamId, bytes(5))[0]);
+      expect(Array.from(m!.payload)).toEqual(Array.from(bytes(5)));
+    };
+
+    it("rejects an oversize piece payload", () => {
+      const r = new Reassembler();
+      expect(() => r.push(raw(1, 0, 2, MAX_PAYLOAD + 1))).toThrow(FrameError);
+      fresh(r, 1);
+    });
+    it("rejects a pieceCount that cannot fit under the byte cap", () => {
+      const r = new Reassembler({ maxMessageBytes: MAX_PAYLOAD * 2 });
+      expect(() => r.push(raw(1, 0, 0xffffffff, 10))).toThrow(FrameError);
+      expect(() => r.push(raw(1, 0, 3, 10))).toThrow(FrameError);
+      fresh(r, 1);
+    });
+    it("enforces the running total", () => {
+      const r = new Reassembler({ maxMessageBytes: MAX_PAYLOAD + 10 });
+      r.push(raw(1, 0, 2, MAX_PAYLOAD));
+      expect(() => r.push(raw(1, 1, 2, 11))).toThrow(FrameError);
+      fresh(r, 1);
+    });
+    it("rejects when maxPartials is exceeded", () => {
+      const r = new Reassembler({ maxPartials: 2 });
+      r.push(raw(1, 0, 2, 4));
+      r.push(raw(2, 0, 2, 4));
+      expect(() => r.push(raw(3, 0, 2, 4))).toThrow(FrameError);
+      fresh(r, 4); // single-piece messages never occupy a slot
+    });
+    it("kills the stream after piece count changed", () => {
+      const r = new Reassembler();
+      r.push(raw(1, 0, 3, 4));
+      expect(() => r.push(raw(1, 1, 4, 4))).toThrow(FrameError);
+      fresh(r, 1);
+      expect(() => r.push(raw(1, 1, 3, 4))).toThrow(FrameError); // no stale partial to continue
+    });
+    it("kills the stream after a restart mid-message", () => {
+      const r = new Reassembler();
+      r.push(raw(1, 0, 3, 4));
+      expect(() => r.push(raw(1, 0, 1, 4))).toThrow(FrameError);
+      fresh(r, 1);
+    });
+    it("kills the stream after out-of-order pieces", () => {
+      const r = new Reassembler();
+      r.push(raw(1, 0, 3, 4));
+      expect(() => r.push(raw(1, 2, 3, 4))).toThrow(FrameError);
+      fresh(r, 1);
+    });
+    it("clear() drops partials", () => {
+      const r = new Reassembler({ maxPartials: 1 });
+      r.push(raw(1, 0, 2, 4));
+      expect(() => r.push(raw(2, 0, 2, 4))).toThrow(FrameError);
+      r.clear();
+      expect(r.push(raw(2, 0, 2, 4))).toBeNull();
+      expect(() => r.push(raw(1, 1, 2, 4))).toThrow(FrameError); // stream 1 was dropped
+    });
+  });
 });
