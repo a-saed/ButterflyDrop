@@ -1,13 +1,15 @@
 /** Token bucket: `capacity` burst, refilled at `refillPerSec`. */
 export class TokenBucket {
+  private readonly capacity: number;
+  private readonly refillPerSec: number;
+  private readonly now: () => number;
   private tokens: number;
   private last: number;
 
-  constructor(
-    private readonly capacity: number,
-    private readonly refillPerSec: number,
-    private readonly now: () => number = Date.now,
-  ) {
+  constructor(capacity: number, refillPerSec: number, now: () => number = Date.now) {
+    this.capacity = capacity;
+    this.refillPerSec = refillPerSec;
+    this.now = now;
     this.tokens = capacity;
     this.last = now();
   }

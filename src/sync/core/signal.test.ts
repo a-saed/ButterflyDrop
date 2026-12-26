@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { SyncHub } from "../../../server/src/sync/hub";
 import { createIdentity, type Identity, type Platform } from "./identity";
 import { createMemorySyncDb, type TrustedDevice } from "./db";
@@ -15,7 +15,7 @@ async function waitFor(cond: () => boolean, ms = 2000): Promise<void> {
   }
 }
 
-function make(hub: SyncHub, identity: Identity, trusted: () => string[] = () => []) {
+function make(hub: SyncHub, identity: Identity, trusted: () => string[] = () => [], registerTimeoutMs?: number) {
   const factory = hubSocketFactory(hub);
   const signal = new SyncSignal({
     url: "ws://fake",
@@ -23,6 +23,7 @@ function make(hub: SyncHub, identity: Identity, trusted: () => string[] = () => 
     getTrusted: trusted,
     createSocket: factory,
     backoff: () => 1,
+    registerTimeoutMs,
   });
   const states: ServerState[] = [];
   signal.on("state", (s) => states.push(s));
@@ -69,6 +70,33 @@ describe("SyncSignal", () => {
     await waitFor(() => a.states.length >= 5 && a.states[4] === "online");
     expect(a.states).toEqual(["connecting", "online", "offline", "connecting", "online"]);
     expect(a.factory.sockets).toHaveLength(2);
+    a.signal.stop();
+  });
+
+  it("retries when the hub never answers", async () => {
+    const hub = new SyncHub();
+    hub.handle = async () => {}; // never replies
+    const a = make(hub, await createIdentity("A", platform), () => [], 20);
+    a.signal.start();
+    await waitFor(() => a.states.length >= 3);
+    expect(a.states.slice(0, 3)).toEqual(["connecting", "offline", "connecting"]);
+    expect(a.factory.sockets.length).toBeGreaterThanOrEqual(2);
+    a.signal.stop();
+  });
+
+  it("a throwing listener does not block the others", async () => {
+    const hub = new SyncHub();
+    const a = make(hub, await createIdentity("A", platform));
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    a.signal.on("state", () => {
+      throw new Error("boom");
+    });
+    let last: string | undefined;
+    a.signal.on("state", (s) => (last = s));
+    a.signal.start();
+    await waitFor(() => last === "online");
+    expect(err).toHaveBeenCalled();
+    err.mockRestore();
     a.signal.stop();
   });
 

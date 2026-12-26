@@ -29,6 +29,8 @@ export interface SyncSignalOptions {
   getTrusted: () => string[];
   createSocket?: (url: string) => SocketLike;
   backoff?: (attempt: number) => number;
+  /** Max time from socket creation to `sync-registered` (default 10 s). */
+  registerTimeoutMs?: number;
 }
 
 type Listener = (v: never) => void;
@@ -40,6 +42,7 @@ export class SyncSignal {
   private readonly backoff: (attempt: number) => number;
   private sock: SocketLike | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private regTimer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
   private attempt = 0;
   private state: ServerState | null = null;
@@ -71,6 +74,7 @@ export class SyncSignal {
     this.running = false;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
+    this.clearRegTimer();
     const s = this.sock;
     this.sock = null;
     if (s) {
@@ -102,7 +106,13 @@ export class SyncSignal {
   // ── internals ──────────────────────────────────────────────────────────
 
   private emit<K extends keyof SignalEvents>(k: K, v: SignalEvents[K]): void {
-    for (const fn of [...(this.listeners.get(k) ?? [])]) (fn as (v: SignalEvents[K]) => void)(v);
+    for (const fn of [...(this.listeners.get(k) ?? [])]) {
+      try {
+        (fn as (v: SignalEvents[K]) => void)(v);
+      } catch (err) {
+        console.error(`SyncSignal listener for "${k}" threw`, err);
+      }
+    }
   }
 
   private setState(s: ServerState): void {
@@ -117,11 +127,19 @@ export class SyncSignal {
     this.sock.send(JSON.stringify(msg));
   }
 
+  private clearRegTimer(): void {
+    if (this.regTimer) clearTimeout(this.regTimer);
+    this.regTimer = null;
+  }
+
   private connect(): void {
     this.timer = null;
     this.setState("connecting");
     const s = this.createSocket(this.opts.url);
     this.sock = s;
+    this.regTimer = setTimeout(() => {
+      if (this.sock === s) this.fail(s);
+    }, this.opts.registerTimeoutMs ?? 10_000);
     s.onopen = () => {
       if (this.sock === s) s.send(JSON.stringify({ type: "sync-hello" }));
     };
@@ -137,6 +155,7 @@ export class SyncSignal {
     };
     s.onclose = () => {
       if (this.sock !== s) return;
+      this.clearRegTimer();
       this.sock = null;
       this.setState("offline");
       if (!this.running) return;
@@ -144,6 +163,15 @@ export class SyncSignal {
         if (this.running) this.connect();
       }, this.backoff(this.attempt++));
     };
+  }
+
+  /** A failed attempt: drop the socket and go through the normal offline/backoff path. */
+  private fail(s: SocketLike): void {
+    if (this.sock !== s) return;
+    const onclose = s.onclose;
+    s.onopen = s.onmessage = null;
+    s.close();
+    if (this.sock === s) onclose?.call(s); // sockets that don't fire onclose for local close
   }
 
   private async onMessage(s: SocketLike, msg: Msg): Promise<void> {
@@ -179,8 +207,12 @@ export class SyncSignal {
         return;
       }
       case "sync-registered":
+        this.clearRegTimer();
         this.attempt = 0;
         this.setState("online");
+        return;
+      case "sync-error":
+        if (this.state !== "online" && msg.code === "bad-signature") this.fail(s);
         return;
       case "sync-presence":
         this.emit("presence", msg.online as string[]);
