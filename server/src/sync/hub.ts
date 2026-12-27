@@ -199,6 +199,7 @@ export class SyncHub {
       st.deviceId = deviceId;
       this.send(conn, { type: "sync-registered", deviceId });
       this.pushPresence(new Set([deviceId, ...prevTrusted, ...trusted]));
+      this.pushPeerUp(deviceId);
       return;
     }
 
@@ -207,6 +208,22 @@ export class SyncHub {
     st.deviceId = deviceId;
     this.send(conn, { type: "sync-registered", deviceId });
     this.pushPresence(new Set([deviceId, ...trusted]));
+    this.pushPeerUp(deviceId);
+  }
+
+  /**
+   * Tell every mutually-trusted, connected device that `deviceId` just (re-)registered, even when
+   * its presence list didn't change (re-register within grace): an offer sent while this device had
+   * no socket was dropped, so the offerer should start over now instead of waiting out its timeout.
+   */
+  private pushPeerUp(deviceId: string): void {
+    const dev = this.devices.get(deviceId);
+    if (!dev) return;
+    for (const other of dev.trusted) {
+      if (other === deviceId || !this.mutual(deviceId, other)) continue;
+      const conn = this.devices.get(other)?.conn;
+      if (conn) this.send(conn, { type: "sync-peer-up", deviceId });
+    }
   }
 
   private trust(deviceId: string, msg: Msg): void {

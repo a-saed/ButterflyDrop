@@ -246,6 +246,7 @@ export class SyncClient {
       const e = this.entries.get(from);
       if (e) void e.peer.handleSignal(payload); // unknown or removed devices are ignored
     });
+    signal.on("peer-up", ({ deviceId }) => this.entries.get(deviceId)?.peer.remoteUp());
     for (const d of devices) this.addDevice(d);
     this.newPairing();
     this.tick = setInterval(() => this.onTick(), LAST_SEEN_PERSIST_MS);
@@ -291,10 +292,10 @@ export class SyncClient {
   }
 
   async removeDevice(deviceId: string): Promise<void> {
-    if (!this.entries.has(deviceId)) return;
-    await this.opts.db.removeTrusted(deviceId); // stored first: a failed write leaves everything as it was
     const e = this.entries.get(deviceId);
     if (!e) return;
+    await this.opts.db.removeTrusted(deviceId); // stored first: a failed write leaves everything as it was
+    if (this.entries.get(deviceId) !== e) return; // removed or re-paired meanwhile
     this.dropEntry(e);
     this.entries.delete(deviceId);
     this.presence.delete(deviceId);

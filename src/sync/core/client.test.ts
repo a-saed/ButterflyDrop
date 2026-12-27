@@ -103,6 +103,31 @@ function breakCurrentLink() {
   pc!.channelPair!.breakLink();
 }
 
+/**
+ * The open DataChannel pair between `from` and its peer: `from`'s end stops draining chunks (the
+ * sender parks on backpressure) and neither end fires "close" when closed (a dead transport).
+ */
+function stallAndMuteLink(from: Side, to: Side) {
+  const pc = [...rtc.net!.pcs].reverse().find((p) => p.channelPair && p.connectionState !== "closed")!;
+  const pair = pc.channelPair!;
+  const fromIsOfferer = snap(from).self!.deviceId < snap(to).self!.deviceId;
+  const end = fromIsOfferer ? pair[0] : pair[1];
+  const send = end.send.bind(end);
+  end.send = (d: ArrayBuffer) => {
+    if (new Uint8Array(d)[1] === 0x02) (end as { bufferedAmount: number }).bufferedAmount += d.byteLength;
+    else send(d);
+  };
+  for (const e of pair) e.close = () => {};
+}
+
+/** Start two clients and return them as [offerer, answerer]. */
+async function orderedPair(mk: () => Side): Promise<[Side, Side]> {
+  const x = mk();
+  const y = mk();
+  await startAll(x, y);
+  return snap(x).self!.deviceId < snap(y).self!.deviceId ? [x, y] : [y, x];
+}
+
 const snap = (s: Side): SyncSnapshot => s.client.getSnapshot();
 const view = (s: Side, other: Side) =>
   snap(s).devices.find((d) => d.deviceId === snap(other).self?.deviceId);
@@ -177,9 +202,24 @@ describe("SyncClient", () => {
     const b2 = side({ db: b.db });
     await startAll(a2, b2);
     expect(snap(a2).self?.deviceId).toBe(snap(a).self?.deviceId);
-    // If a2 registers while b is still in the hub's 12 s offline grace, a2's first offer is
-    // dropped (b has no socket yet) and the link only comes up after the 30 s connect timeout.
-    await advanceUntil(() => linked(a2, b2), 40_000);
+    // Whichever registers first, the hub's sync-peer-up makes the offerer (re)start at once:
+    // no fake time needs to pass.
+    await settle(() => linked(a2, b2));
+  });
+
+  it("answerer reloads within the hub's grace → relinked within 5 s", async () => {
+    const [off, ans] = await orderedPair(() => side());
+    await pair(off, ans);
+    await settle(() => linked(off, ans));
+    ans.client.stop(); // reload: the hub keeps it "online" for 12 s
+    await settle(() => view(off, ans)?.link !== "connected");
+    await advance(2000, 500); // the offerer's 1 s retry goes out and is dropped (no socket)
+    expect(view(off, ans)?.link).toBe("connecting");
+    const ans2 = side({ db: ans.db });
+    await ans2.client.start();
+    const t0 = Date.now();
+    await advanceUntil(() => linked(off, ans2), 5000);
+    expect(Date.now() - t0).toBeLessThan(5000);
   });
 
   it("keeps an open link when presence drops", async () => {
@@ -206,12 +246,11 @@ describe("SyncClient", () => {
     expect(rtc.net!.pcs.length).toBe(pcs + 2);
   });
 
-  it("ignores presence and signals for unknown or removed devices", async () => {
-    const a = side();
-    const b = side();
-    await startAll(a, b);
+  it("ignores presence, signals and peer-up for unknown or removed devices", async () => {
+    const [a, b] = await orderedPair(() => side()); // a is the offerer: it would be the one to reconnect
     const stranger = "S".repeat(22);
     inject(a, { type: "sync-presence", online: [stranger] });
+    inject(a, { type: "sync-peer-up", deviceId: stranger });
     inject(a, { type: "sync-signal", from: stranger, payload: { body: { kind: "offer", connId: "x", sdp: "fake:0:offer" }, sig: "AA" } });
     await settle();
     expect(snap(a).devices).toHaveLength(0);
@@ -224,6 +263,7 @@ describe("SyncClient", () => {
     await settle(() => view(b, a)?.link === "idle");
     const pcs = rtc.net!.pcs.length;
     inject(a, { type: "sync-presence", online: [bId] });
+    inject(a, { type: "sync-peer-up", deviceId: bId });
     inject(a, { type: "sync-signal", from: bId, payload: { body: { kind: "offer", connId: "y", sdp: "fake:0:offer" }, sig: "AA" } });
     await advance(5000);
     expect(snap(a).devices).toHaveLength(0);
@@ -271,14 +311,29 @@ describe("SyncClient", () => {
     await startAll(a, b);
     await pair(a, b);
     await settle(() => linked(a, b));
+    // Dead transport (no "close" events), sender parked: only the client's abort can end the test.
+    stallAndMuteLink(a, b);
     let err: unknown = null;
-    void a.client.runSpeedTest(snap(b).self!.deviceId, 1024 * 1024 * 1024).catch((e) => (err = e));
+    void a.client.runSpeedTest(snap(b).self!.deviceId, 4 * 1024 * 1024).catch((e) => (err = e));
+    await settle();
+    expect(err).toBeNull();
     await a.client.removeDevice(snap(b).self!.deviceId);
     await settle(() => err !== null);
+    expect(String(err)).toMatch(/cancelled/);
+
+    const c = side();
+    const d = side();
+    await startAll(c, d);
+    await pair(c, d);
+    await settle(() => linked(c, d));
+    stallAndMuteLink(c, d);
     let err2: unknown = null;
-    void b.client.runSpeedTest(snap(a).self!.deviceId, 1024 * 1024 * 1024).catch((e) => (err2 = e));
-    b.client.stop();
+    void c.client.runSpeedTest(snap(d).self!.deviceId, 4 * 1024 * 1024).catch((e) => (err2 = e));
+    await settle();
+    expect(err2).toBeNull();
+    c.client.stop();
     await settle(() => err2 !== null);
+    expect(String(err2)).toMatch(/cancelled/);
   });
 
   it("persists lastSeenAt about once a minute while connected", async () => {

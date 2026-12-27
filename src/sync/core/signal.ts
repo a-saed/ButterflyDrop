@@ -7,6 +7,8 @@ export interface SignalEvents {
   state: ServerState;
   presence: string[];
   signal: { from: string; payload: unknown };
+  /** A mutually-trusted device just (re-)registered with the server. */
+  "peer-up": { deviceId: string };
   "invite-created": { inviteId: string; expiresAt: number };
   "invite-joined": { inviteId: string; role: "inviter" | "joiner" };
   "invite-signal": { inviteId: string; payload: unknown };
@@ -222,6 +224,11 @@ export class SyncSignal {
         return;
       case "sync-presence":
         this.emit("presence", msg.online as string[]);
+        return;
+      case "sync-peer-up":
+        if (typeof msg.deviceId === "string" && /^[A-Za-z0-9_-]{22}$/.test(msg.deviceId)) {
+          this.emit("peer-up", { deviceId: msg.deviceId });
+        }
         return;
       case "sync-signal":
         this.emit("signal", { from: msg.from as string, payload: msg.payload });

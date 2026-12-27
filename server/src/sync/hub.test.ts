@@ -263,6 +263,35 @@ describe("presence", () => {
     expect(online(a2)).toEqual([idB.deviceId]);
   });
 
+  it("re-register within grace sends sync-peer-up to mutually trusted devices", async () => {
+    const a = await connect(idA, [idB.deviceId]);
+    const b = await connect(idB, [idA.deviceId]);
+    expect(a.ofType("sync-peer-up")).toEqual([{ type: "sync-peer-up", deviceId: idB.deviceId }]);
+    const n = a.ofType("sync-presence").length;
+    hub.detach(b);
+    clock.advance(5_000);
+    await connect(idB, [idA.deviceId]);
+    expect(a.ofType("sync-presence")).toHaveLength(n); // presence deduped…
+    expect(a.ofType("sync-peer-up")).toHaveLength(2); // …peer-up is not
+    expect(a.last("sync-peer-up")).toEqual({ type: "sync-peer-up", deviceId: idB.deviceId });
+  });
+
+  it("sync-peer-up is not sent to a device that doesn't trust back", async () => {
+    const a = await connect(idA, []);
+    const c = await connect(idC, [idB.deviceId]); // trusts B, B doesn't trust C
+    await connect(idB, [idA.deviceId]);
+    expect(a.ofType("sync-peer-up")).toHaveLength(0);
+    expect(c.ofType("sync-peer-up")).toHaveLength(0);
+  });
+
+  it("sync-peer-up is not sent to devices without a connection", async () => {
+    const a = await connect(idA, [idB.deviceId]);
+    hub.detach(a); // A in grace, no socket
+    const sentBefore = a.sent.length;
+    await connect(idB, [idA.deviceId]);
+    expect(a.sent).toHaveLength(sentBefore);
+  });
+
   it("trust removal stops presence", async () => {
     const a = await connect(idA, [idB.deviceId]);
     const b = await connect(idB, [idA.deviceId]);

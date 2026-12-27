@@ -150,6 +150,22 @@ export class SyncPeer {
     else this.connect();
   }
 
+  /**
+   * The server says this device just (re-)registered. An offer we sent while it had no socket was
+   * dropped, so (offerer only) abandon any attempt that isn't connected and start over now, with
+   * the backoff reset. A connected link is left alone; the answerer waits for the new offer.
+   */
+  remoteUp(): void {
+    if (this.closed || !this.offerer || this._state === "connected") return;
+    this.online = true; // it registered, so it is reachable through the server
+    this.clearRetry();
+    this.attempt = 0;
+    this.lastFailureAt = null;
+    const c = this.conn;
+    if (c) this.teardown(c, false);
+    this.connect();
+  }
+
   /** Feed a `sync-signal` payload from this peer. Verification is serialized so ICE never overtakes its offer. */
   handleSignal(env: unknown): Promise<void> {
     const run = this.inbound.then(async () => {

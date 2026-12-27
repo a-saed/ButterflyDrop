@@ -61,6 +61,29 @@ describe("SyncSignal", () => {
     b.signal.stop();
   });
 
+  it("emits peer-up when a trusted device registers, and ignores malformed ones", async () => {
+    const hub = new SyncHub();
+    const ia = await createIdentity("A", platform);
+    const ib = await createIdentity("B", platform);
+    const a = make(hub, ia, () => [ib.deviceId]);
+    const b = make(hub, ib, () => [ia.deviceId]);
+    const ups: string[] = [];
+    a.signal.on("peer-up", (e) => ups.push(e.deviceId));
+    a.signal.start();
+    await waitFor(() => a.states.includes("online"));
+    b.signal.start();
+    await waitFor(() => ups.length === 1);
+    expect(ups).toEqual([ib.deviceId]);
+    const sock = a.factory.sockets[0];
+    for (const deviceId of [undefined, 5, "short", "x".repeat(22) + "!"]) {
+      sock.onmessage?.({ data: JSON.stringify({ type: "sync-peer-up", deviceId }) });
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    expect(ups).toEqual([ib.deviceId]);
+    a.signal.stop();
+    b.signal.stop();
+  });
+
   it("reconnects and re-registers after the socket closes", async () => {
     const hub = new SyncHub();
     const a = make(hub, await createIdentity("A", platform));

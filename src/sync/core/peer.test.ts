@@ -414,4 +414,84 @@ describe("SyncPeer", () => {
     expect(pa.state).toBe("connecting");
     expect(net.pcs).toHaveLength(2);
   });
+
+  describe("remoteUp", () => {
+    it("offerer connected → no-op", async () => {
+      await connect();
+      const n = net.pcs.length;
+      pa.remoteUp();
+      await settle();
+      expect(net.pcs).toHaveLength(n);
+      expect(bothConnected()).toBe(true);
+    });
+
+    it("answerer → no-op", async () => {
+      pb.setOnline(true);
+      pb.remoteUp();
+      await settle();
+      expect(net.pcs).toHaveLength(0);
+      expect(pb.state).toBe("idle");
+    });
+
+    it("offerer idle (never online) → connects now", async () => {
+      pb.setOnline(true);
+      pa.remoteUp();
+      await settle(bothConnected);
+    });
+
+    it("offerer with a pending attempt → replaces it; the stale attempt's signals are ignored", async () => {
+      router.setDrop(() => true); // the answerer is "away": the first offer goes nowhere
+      pa.setOnline(true);
+      pb.setOnline(true);
+      await settle(() => router.held.some((m) => m.env.body.kind === "offer"));
+      expect(pa.state).toBe("connecting");
+      const oldConn = router.held[0].env.body.connId;
+      pa.remoteUp();
+      await settle(() => router.held.filter((m) => m.env.body.kind === "offer").length === 2);
+      expect(net.pcs[0].connectionState).toBe("closed");
+      router.setDrop(null);
+      // Deliver everything, stale attempt first: pb answers the old offer, pa must ignore that answer.
+      for (const m of router.held.splice(0)) router.deliver(m);
+      await settle(bothConnected);
+      const newConn = router.log.filter((m) => m.env.body.kind === "offer")[1].env.body.connId;
+      expect(newConn).not.toBe(oldConn);
+      const live = net.pcs.filter((pc) => pc.connectionState === "connected");
+      expect(live).toHaveLength(2);
+      expect(live).not.toContain(net.pcs[0]);
+      // No leaked timers: nothing new happens for a minute.
+      const n = net.pcs.length;
+      for (let i = 0; i < 6; i++) await vi.advanceTimersByTimeAsync(10_000);
+      expect(net.pcs).toHaveLength(n);
+      expect(bothConnected()).toBe(true);
+    });
+
+    it("offerer in backoff → connects now and resets the backoff", async () => {
+      net.failConnections = true;
+      pa.setOnline(true);
+      pb.setOnline(true);
+      await settle(() => pa.state === "idle" && net.pcs.length === 2);
+      await vi.advanceTimersByTimeAsync(1000); // attempt 2 fails too → next backoff would be 2 s
+      await settle(() => pa.state === "idle" && net.pcs.length === 4);
+      pa.remoteUp(); // no fake time passes: the backoff timer is cancelled, a new attempt starts now
+      await settle(() => net.pcs.length === 6 && pa.state === "idle"); // …and fails as well
+      // Backoff was reset: the next retry comes after 1 s (attempt 0), not 2 s.
+      net.failConnections = false;
+      await vi.advanceTimersByTimeAsync(999);
+      expect(net.pcs).toHaveLength(6);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(net.pcs).toHaveLength(7);
+      await settle(bothConnected);
+      // and the cancelled 2 s timer doesn't fire a second attempt
+      const n = net.pcs.length;
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(net.pcs).toHaveLength(n);
+    });
+
+    it("after close() → no-op", async () => {
+      pa.close();
+      pa.remoteUp();
+      await settle();
+      expect(net.pcs).toHaveLength(0);
+    });
+  });
 });
