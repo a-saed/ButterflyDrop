@@ -36,6 +36,16 @@ function setup(opts: { bytesPerMs?: number; withReceiver?: boolean } = {}) {
   return { pair, a, b, peer, receiver };
 }
 
+
+/** Chunks vanish into a stuck transport: they count toward bufferedAmount and never drain. */
+function stickChunks(ch: Channel) {
+  const send = ch.send.bind(ch);
+  ch.send = (d: ArrayBuffer) => {
+    if (new Uint8Array(d)[1] === KIND_CHUNK) (ch as { bufferedAmount: number }).bufferedAmount += d.byteLength;
+    else send(d);
+  };
+}
+
 describe("speed test", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
@@ -113,5 +123,64 @@ describe("speed test", () => {
     pair.breakLink();
     await vi.advanceTimersByTimeAsync(10);
     await settled;
+  });
+
+  it("a dead channel that never fires close still rejects, and the next test can run", async () => {
+    const { a, peer } = setup();
+    await vi.advanceTimersByTimeAsync(0);
+    stickChunks(a);
+    const p = runSpeedTest(peer, 4 * MiB);
+    const settled = expect(p).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(10); // READY is tiny; the sender is now parked on backpressure
+    expect(a.bufferedAmount).toBeGreaterThanOrEqual(MiB);
+    // Transport dies: close() that never emits "close" (allowed by the spec after pc.close()).
+    a.close = () => {};
+    (a as { readyState: string }).readyState = "closed";
+    await vi.advanceTimersByTimeAsync(SPEED_TIMEOUT_MS + 1);
+    await settled;
+
+    const fresh = setup();
+    await vi.advanceTimersByTimeAsync(0);
+    peer.channel = fresh.a;
+    peer.sendControl = fresh.peer.sendControl;
+    // Replies from the fresh receiver are routed to `fresh.peer`; forward them to `peer`.
+    fresh.a.addEventListener("message", (e) => {
+      const m = new Reassembler().push(e!.data);
+      if (m?.kind === KIND_CONTROL) onSpeedReply(peer, decodeControl(m.payload));
+    });
+    const next = runSpeedTest(peer, 65_520);
+    await vi.advanceTimersByTimeAsync(100);
+    expect((await next).bytes).toBe(65_520);
+  });
+
+  it("fails fast when the peer's channel is replaced", async () => {
+    const { a, peer } = setup({ bytesPerMs: 1000 });
+    await vi.advanceTimersByTimeAsync(0);
+    const p = runSpeedTest(peer, 4 * MiB);
+    const settled = expect(p).rejects.toThrow("closed");
+    await vi.advanceTimersByTimeAsync(5);
+    expect(a.bufferedAmount).toBeGreaterThanOrEqual(MiB); // parked on backpressure
+    peer.channel = null;
+    await vi.advanceTimersByTimeAsync(1000); // the next bufferedamountlow (≈ 0.8 s) re-checks the channel
+    await settled;
+  });
+
+  it("an abort signal rejects a running test and frees the peer", async () => {
+    const { a, peer } = setup();
+    await vi.advanceTimersByTimeAsync(0);
+    stickChunks(a);
+    const ac = new AbortController();
+    const p = runSpeedTest(peer, 4 * MiB, undefined, { signal: ac.signal });
+    const settled = expect(p).rejects.toThrow("cancelled");
+    await vi.advanceTimersByTimeAsync(10);
+    ac.abort();
+    await settled;
+    // The peer is free again: a new test starts (and is cancelled) instead of "already running".
+    const ac2 = new AbortController();
+    const q = runSpeedTest(peer, 1024, undefined, { signal: ac2.signal });
+    ac2.abort();
+    await expect(q).rejects.toThrow("cancelled");
+    const again = runSpeedTest(peer, 1024, undefined, { signal: AbortSignal.abort() });
+    await expect(again).rejects.toThrow("cancelled");
   });
 });

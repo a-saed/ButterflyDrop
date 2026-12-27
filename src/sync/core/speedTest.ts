@@ -60,8 +60,15 @@ export function onSpeedReply(peer: object, f: { t: string } & Record<string, unk
  * (first to last byte). Backpressure: queue while `bufferedAmount < 1 MiB`, then wait for
  * `bufferedamountlow` (threshold 256 KiB). Any `send()` error rejects.
  */
-export function runSpeedTest(peer: SpeedPeer, bytes: number, onProgress?: (n: number) => void): Promise<SpeedResult> {
+export function runSpeedTest(
+  peer: SpeedPeer,
+  bytes: number,
+  onProgress?: (n: number) => void,
+  opts: { signal?: AbortSignal } = {},
+): Promise<SpeedResult> {
+  const abort = opts.signal;
   if (!validBytes(bytes)) return Promise.reject(new RangeError("Speed test size is out of range"));
+  if (abort?.aborted) return Promise.reject(new Error("Speed test was cancelled"));
   if (running.has(peer)) return Promise.reject(new Error("A speed test is already running with this device"));
   const ch = peer.channel;
   if (!ch || ch.readyState !== "open") return Promise.reject(new Error("Sync link is not connected"));
@@ -71,15 +78,19 @@ export function runSpeedTest(peer: SpeedPeer, bytes: number, onProgress?: (n: nu
     let finished = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let wake: (() => void) | null = null;
+    let streaming = false;
 
     const cleanup = () => {
       finished = true;
       if (timer) clearTimeout(timer);
       timer = null;
-      wake = null;
       ch.removeEventListener("close", onClose);
       ch.removeEventListener("bufferedamountlow", onLow);
+      abort?.removeEventListener("abort", onAbort);
       if (running.get(peer) === pending) running.delete(peer);
+      const w = wake; // let a parked stream loop exit
+      wake = null;
+      w?.();
     };
     const fail = (err: unknown) => {
       if (finished) return;
@@ -91,6 +102,9 @@ export function runSpeedTest(peer: SpeedPeer, bytes: number, onProgress?: (n: nu
       timer = setTimeout(() => fail(new Error(`Speed test timed out waiting for ${what}`)), SPEED_TIMEOUT_MS);
     };
     const onClose = () => fail(new Error("Sync link closed during the speed test"));
+    const onAbort = () => fail(new Error("Speed test was cancelled"));
+    /** A dead transport may never fire `close`, so the channel is re-checked at every step. */
+    const alive = () => ch.readyState === "open" && peer.channel === ch;
     const onLow = () => {
       const w = wake;
       wake = null;
@@ -103,8 +117,12 @@ export function runSpeedTest(peer: SpeedPeer, bytes: number, onProgress?: (n: nu
       let sent = 0;
       while (sent < bytes) {
         if (finished) return;
+        if (!alive()) throw new Error("Sync link closed during the speed test");
         if (ch.bufferedAmount >= SPEED_HIGH_WATER) {
+          arm("the link to drain"); // stall timer: no bufferedamountlow within 30 s fails the test
           await new Promise<void>((r) => (wake = r));
+          if (timer) clearTimeout(timer);
+          timer = null;
           continue;
         }
         const len = Math.min(MAX_PAYLOAD, bytes - sent);
@@ -118,9 +136,11 @@ export function runSpeedTest(peer: SpeedPeer, bytes: number, onProgress?: (n: nu
     const pending: Pending = {
       id,
       onReady: () => {
-        if (finished || timer === null) return;
-        clearTimeout(timer);
+        if (finished || streaming) return;
+        streaming = true;
+        if (timer) clearTimeout(timer);
         timer = null;
+        if (!alive()) return fail(new Error("Sync link closed during the speed test"));
         stream().catch(fail);
       },
       onDone: (f) => {
@@ -139,6 +159,7 @@ export function runSpeedTest(peer: SpeedPeer, bytes: number, onProgress?: (n: nu
     running.set(peer, pending);
     ch.addEventListener("close", onClose);
     ch.addEventListener("bufferedamountlow", onLow);
+    abort?.addEventListener("abort", onAbort);
     arm("the other device");
     try {
       peer.sendControl({ t: "SPEED_START", id, bytes });

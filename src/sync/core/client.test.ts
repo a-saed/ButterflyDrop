@@ -81,6 +81,18 @@ function makeClient(hub: SyncHub, extra: { db?: SyncDb; lock?: LockFn } = {}): S
   return { client, db, sockets };
 }
 
+/** Feed a raw server message to the client's current socket. */
+function inject(s: Side, msg: object) {
+  const sock = s.sockets.sockets[s.sockets.sockets.length - 1];
+  sock.onmessage?.({ data: JSON.stringify(msg) });
+}
+
+/** Break the newest open fake DataChannel pair (both ends close). */
+function breakCurrentLink() {
+  const pc = [...rtc.net!.pcs].reverse().find((p) => p.channelPair && p.connectionState !== "closed");
+  pc!.channelPair!.breakLink();
+}
+
 const snap = (s: Side): SyncSnapshot => s.client.getSnapshot();
 const view = (s: Side, other: Side) =>
   snap(s).devices.find((d) => d.deviceId === snap(other).self?.deviceId);
@@ -174,6 +186,135 @@ describe("SyncClient", () => {
     await settle(() => view(a, b)?.online === true && view(b, a)?.online === true);
     expect(linked(a, b)).toBe(true);
     expect(rtc.net!.pcs.length).toBe(pcs);
+    // Presence was re-applied to the peers: the offerer only retries a broken link while online.
+    breakCurrentLink();
+    await settle(() => view(a, b)?.link !== "connected");
+    await advance(1500, 500);
+    await settle(() => linked(a, b));
+    expect(rtc.net!.pcs.length).toBe(pcs + 2);
+  });
+
+  it("ignores presence and signals for unknown or removed devices", async () => {
+    const a = side();
+    const b = side();
+    await startAll(a, b);
+    const stranger = "S".repeat(22);
+    inject(a, { type: "sync-presence", online: [stranger] });
+    inject(a, { type: "sync-signal", from: stranger, payload: { body: { kind: "offer", connId: "x", sdp: "fake:0:offer" }, sig: "AA" } });
+    await settle();
+    expect(snap(a).devices).toHaveLength(0);
+    expect(rtc.net!.pcs).toHaveLength(0);
+
+    await pair(a, b);
+    await settle(() => linked(a, b));
+    const bId = snap(b).self!.deviceId;
+    await a.client.removeDevice(bId);
+    await settle(() => view(b, a)?.link === "idle");
+    const pcs = rtc.net!.pcs.length;
+    inject(a, { type: "sync-presence", online: [bId] });
+    inject(a, { type: "sync-signal", from: bId, payload: { body: { kind: "offer", connId: "y", sdp: "fake:0:offer" }, sig: "AA" } });
+    await advance(5000);
+    expect(snap(a).devices).toHaveLength(0);
+    expect(rtc.net!.pcs.length).toBe(pcs);
+  });
+
+  it("aborts a running speed test when the link drops", async () => {
+    const a = side();
+    const b = side();
+    await startAll(a, b);
+    await pair(a, b);
+    await settle(() => linked(a, b));
+    const bId = snap(b).self!.deviceId;
+    // Stall the sender on backpressure: chunks enter the buffer and never drain.
+    const ch = rtc.net!.pcs.find((p) => p.channelPair && p.connectionState !== "closed")!;
+    const offerSide = snap(a).self!.deviceId < bId ? ch.channelPair![0] : ch.channelPair![1];
+    const send = offerSide.send.bind(offerSide);
+    offerSide.send = (d: ArrayBuffer) => {
+      if (new Uint8Array(d)[1] === 0x02) (offerSide as { bufferedAmount: number }).bufferedAmount += d.byteLength;
+      else send(d);
+    };
+    let err: unknown = null;
+    void a.client.runSpeedTest(bId, 4 * 1024 * 1024).catch((e) => (err = e));
+    await settle();
+    expect(err).toBeNull();
+    // The transport dies without the channel ever firing "close" (allowed after pc.close()):
+    // only the client noticing the link state change can stop the test.
+    for (const end of ch.channelPair!) end.close = () => {};
+    for (const pc of rtc.net!.pcs) if (pc.connectionState !== "closed") pc.fail();
+    await settle(() => err !== null);
+    await advance(1500, 500);
+    await settle(() => linked(a, b));
+    const r = await (async () => {
+      let res: { bytes: number } | null = null;
+      void a.client.runSpeedTest(bId, 65_520).then((x) => (res = x));
+      await settle(() => res !== null);
+      return res!;
+    })();
+    expect(r.bytes).toBe(65_520);
+  });
+
+  it("removeDevice and stop abort running speed tests", async () => {
+    const a = side();
+    const b = side();
+    await startAll(a, b);
+    await pair(a, b);
+    await settle(() => linked(a, b));
+    let err: unknown = null;
+    void a.client.runSpeedTest(snap(b).self!.deviceId, 1024 * 1024 * 1024).catch((e) => (err = e));
+    await a.client.removeDevice(snap(b).self!.deviceId);
+    await settle(() => err !== null);
+    let err2: unknown = null;
+    void b.client.runSpeedTest(snap(a).self!.deviceId, 1024 * 1024 * 1024).catch((e) => (err2 = e));
+    b.client.stop();
+    await settle(() => err2 !== null);
+  });
+
+  it("persists lastSeenAt about once a minute while connected", async () => {
+    const a = side();
+    const b = side();
+    await startAll(a, b);
+    await pair(a, b);
+    await settle(() => linked(a, b));
+    const put = vi.spyOn(a.db, "putTrusted");
+    await advance(180_000, 5000);
+    expect(linked(a, b)).toBe(true);
+    expect(put.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(put.mock.calls.length).toBeLessThanOrEqual(4);
+    const stored = (await a.db.listTrusted())[0];
+    expect(stored.lastSeenAt).toBe(view(a, b)?.lastSeenAt);
+  });
+
+  it("a startup failure releases the lock and reports error", async () => {
+    const lock = fakeLocks();
+    const bad = createMemorySyncDb();
+    bad.getIdentity = async () => {
+      throw new Error("disk on fire");
+    };
+    const t1 = side({ db: bad, lock });
+    await expect(t1.client.start()).rejects.toThrow("disk on fire");
+    expect(snap(t1).status).toBe("error");
+    const t2 = side({ lock });
+    await t2.client.start();
+    expect(snap(t2).status).toBe("ready");
+  });
+
+  it("a failure while taking over from another tab reports error", async () => {
+    const lock = fakeLocks();
+    const good = createMemorySyncDb();
+    const t1 = side({ db: good, lock });
+    await t1.client.start();
+    const bad = createMemorySyncDb();
+    bad.listTrusted = async () => {
+      throw new Error("disk on fire");
+    };
+    const t2 = side({ db: bad, lock });
+    await t2.client.start();
+    expect(snap(t2).status).toBe("other-tab");
+    t1.client.stop();
+    await settle(() => snap(t2).status === "error");
+    const t3 = side({ lock });
+    await t3.client.start();
+    expect(snap(t3).status).toBe("ready");
   });
 
   it.each(["offerer", "answerer"])("removeDevice by the %s closes the link on both sides and it never reconnects", async (role) => {

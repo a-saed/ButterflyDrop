@@ -29,7 +29,8 @@ export interface DeviceView {
 }
 
 export interface SyncSnapshot {
-  status: "starting" | "other-tab" | "ready" | "unsupported";
+  /** "error": startup failed (storage or lock); the engine is not running. */
+  status: "starting" | "other-tab" | "ready" | "unsupported" | "error";
   server: ServerState;
   self: { deviceId: string; name: string; platform: Platform; fingerprint: string } | null;
   /** Sorted: connected first, then online, then by lastSeenAt (most recent first). */
@@ -96,6 +97,8 @@ interface Entry {
   wasConnected: boolean;
   lastPersistAt: number;
   persistPending: boolean;
+  /** Running speed tests; aborted when the link drops, the device is removed or the client stops. */
+  speedTests: Set<AbortController>;
 }
 
 /**
@@ -145,12 +148,16 @@ export class SyncClient {
   stop(): void {
     if (this.stopped) return;
     this.stopped = true;
+    this.teardown();
+    this.changed();
+  }
+
+  private teardown(): void {
     if (this.tick) clearInterval(this.tick);
     this.tick = null;
     for (const e of this.entries.values()) {
       this.flushLastSeen(e, true);
-      e.unsub();
-      e.peer.close();
+      this.dropEntry(e);
     }
     this.entries.clear();
     this.presence.clear();
@@ -162,6 +169,14 @@ export class SyncClient {
     this.releaseLock?.();
     this.releaseLock = null;
     this.server = "offline";
+  }
+
+  /** Startup failed: release everything (including the lock) and report "error". */
+  private startFailed(err: unknown): void {
+    console.error("[sync] engine failed to start", err);
+    this.stopped = true;
+    this.teardown();
+    this.status = "error";
     this.changed();
   }
 
@@ -171,21 +186,26 @@ export class SyncClient {
       this.changed();
       return;
     }
-    const lock = this.opts.lock ?? defaultLock();
-    if (lock) {
-      const granted = await this.acquire(lock, true);
-      if (this.stopped) return;
-      if (!granted) {
-        this.status = "other-tab";
-        this.changed();
-        // Take over in the background once the other tab lets go.
-        void this.acquire(lock, false).then((ok) => {
-          if (ok && !this.stopped) return this.run();
-        }).catch((err) => console.error("[sync] engine failed to start", err));
-        return;
+    try {
+      const lock = this.opts.lock ?? defaultLock();
+      if (lock) {
+        const granted = await this.acquire(lock, true);
+        if (this.stopped) return;
+        if (!granted) {
+          this.status = "other-tab";
+          this.changed();
+          // Take over in the background once the other tab lets go; a failure there shows as "error".
+          void this.acquire(lock, false)
+            .then((ok) => (ok && !this.stopped ? this.run() : undefined))
+            .catch((err) => this.startFailed(err));
+          return;
+        }
       }
+      await this.run();
+    } catch (err) {
+      this.startFailed(err);
+      throw err;
     }
-    await this.run();
   }
 
   /** Resolves true once the lock is held (until stop()), false if `ifAvailable` and taken. */
@@ -271,21 +291,23 @@ export class SyncClient {
   }
 
   async removeDevice(deviceId: string): Promise<void> {
+    if (!this.entries.has(deviceId)) return;
+    await this.opts.db.removeTrusted(deviceId); // stored first: a failed write leaves everything as it was
     const e = this.entries.get(deviceId);
     if (!e) return;
+    this.dropEntry(e);
     this.entries.delete(deviceId);
     this.presence.delete(deviceId);
-    e.unsub();
-    e.peer.close();
     this.signal?.updateTrust();
     this.changed();
-    await this.opts.db.removeTrusted(deviceId);
   }
 
   runSpeedTest(deviceId: string, bytes = DEFAULT_SPEED_TEST_BYTES, onProgress?: (sent: number) => void): Promise<SpeedResult> {
     const e = this.entries.get(deviceId);
     if (!e) return Promise.reject(new Error("That device isn't paired"));
-    return runSpeedTest(e.peer, bytes, onProgress);
+    const ac = new AbortController();
+    e.speedTests.add(ac);
+    return runSpeedTest(e.peer, bytes, onProgress, { signal: ac.signal }).finally(() => e.speedTests.delete(ac));
   }
 
   // ── devices ────────────────────────────────────────────────────────────
@@ -311,6 +333,7 @@ export class SyncClient {
       wasConnected: false,
       lastPersistAt: 0,
       persistPending: false,
+      speedTests: new Set(),
     };
     entry.unsub = peer.onChange(() => this.onPeerChange(entry));
     this.entries.set(deviceId, entry);
@@ -324,8 +347,7 @@ export class SyncClient {
     if (old) {
       // Re-paired: the stored key may have changed, so start from a fresh peer.
       this.entries.delete(d.deviceId);
-      old.unsub();
-      old.peer.close();
+      this.dropEntry(old);
     }
     this.addDevice(d);
     this.signal?.updateTrust();
@@ -345,7 +367,10 @@ export class SyncClient {
     const connected = e.peer.state === "connected";
     if (connected !== e.wasConnected) {
       e.wasConnected = connected;
-      if (!connected) e.receiver.reset();
+      if (!connected) {
+        e.receiver.reset();
+        this.abortSpeedTests(e);
+      }
       this.touch(e);
     }
     this.changed();
@@ -355,8 +380,11 @@ export class SyncClient {
     this.server = s;
     if (s !== "online" && this.presence.size > 0) {
       // We can't see presence without the server; open links stay up regardless.
+      for (const e of this.entries.values()) {
+        if (this.presence.has(e.device.deviceId)) this.touch(e);
+        e.peer.setOnline(false);
+      }
       this.presence.clear();
-      for (const e of this.entries.values()) e.peer.setOnline(false);
     }
     this.changed();
   }
@@ -405,6 +433,19 @@ export class SyncClient {
     e.persistPending = false;
     e.lastPersistAt = now;
     this.opts.db.putTrusted({ ...e.device }).catch((err) => console.error("[sync] could not save last-seen time", err));
+  }
+
+  private abortSpeedTests(e: Entry): void {
+    for (const ac of [...e.speedTests]) ac.abort();
+    e.speedTests.clear();
+  }
+
+  /** Stop everything for one device (the caller removes it from `entries`). */
+  private dropEntry(e: Entry): void {
+    e.unsub();
+    this.abortSpeedTests(e);
+    e.receiver.reset();
+    e.peer.close();
   }
 
   // ── pairing ────────────────────────────────────────────────────────────
