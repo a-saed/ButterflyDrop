@@ -58,8 +58,18 @@ import { Button } from "@/components/ui/button";
 import { useDropzone } from "react-dropzone";
 import { useSoundEffects } from "@/hooks/useSoundEffects";
 import { cn } from "@/lib/utils";
+import { SyncHome } from "@/sync/ui/SyncHome";
+import { takePairLink } from "@/sync/ui/pairHash";
 
 type AppTab = "send" | "sync";
+
+// A `#pair=…` link carries the pairing secret: take it out of the address bar and history
+// now, at module load — before anything renders, logs or persists the URL — and keep it in
+// memory for the Sync tab.
+const initialPairLink =
+  typeof window !== "undefined"
+    ? takePairLink(window.location, window.history)
+    : null;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // AppContent
@@ -120,7 +130,29 @@ function AppContent() {
   } = useFileTransfer();
 
   // ── UI state ──────────────────────────────────────────────────────────────
-  const [activeTab, setActiveTab] = useState<AppTab>("send");
+  const [activeTab, setActiveTab] = useState<AppTab>(
+    initialPairLink ? "sync" : "send",
+  );
+  const [pendingPairLink, setPendingPairLink] = useState<string | null>(
+    initialPairLink,
+  );
+  const clearPendingPairLink = useCallback(() => setPendingPairLink(null), []);
+
+  // A pairing link opened in this already-open tab arrives as a hash change.
+  useEffect(() => {
+    const onHashChange = (e: HashChangeEvent) => {
+      const link = takePairLink(
+        window.location,
+        window.history,
+        new URL(e.oldURL).hash,
+      );
+      if (!link) return;
+      setPendingPairLink(link);
+      setActiveTab("sync");
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [selectedPeerId, setSelectedPeerId] = useState<string | undefined>();
 
@@ -1118,12 +1150,13 @@ function AppContent() {
           </main>
         )}
 
-        {/* ── Tab: SYNC (placeholder until Sync v2 UI lands) ─────────────── */}
+        {/* ── Tab: SYNC ───────────────────────────────────────────────────── */}
         {activeTab === "sync" && (
           <main className="flex-1 overflow-y-auto min-h-0">
-            <div className="max-w-2xl mx-auto px-4 sm:px-6 py-6">
-              <div data-testid="sync-placeholder" />
-            </div>
+            <SyncHome
+              pairLink={pendingPairLink}
+              onPairLinkTaken={clearPendingPairLink}
+            />
           </main>
         )}
       </div>

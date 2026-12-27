@@ -1,0 +1,42 @@
+/**
+ * The one SyncClient for this tab (R12). Created on first use and never stopped by React:
+ * SyncClient.stop() is final, so unmounts, StrictMode and tab switches must not touch it.
+ * It is stopped only when the page is really going away.
+ */
+import { SIGNALING_URL } from "@/lib/signalingConfig";
+import { SyncClient } from "../core/client";
+import { openIdbSyncDb } from "../core/db";
+import { lazySyncDb } from "./lazyDb";
+
+let client: SyncClient | null = null;
+
+export function getSyncClient(): SyncClient {
+  if (client) return client;
+  const c = new SyncClient({
+    db: lazySyncDb(openIdbSyncDb),
+    signalUrl: SIGNALING_URL,
+    origin: window.location.origin,
+  });
+  client = c;
+  window.addEventListener("pagehide", (e) => {
+    // A bfcache'd page may come back; keep the engine for it. Otherwise the page is unloading.
+    if (!e.persisted) c.stop();
+  });
+  if (import.meta.hot) {
+    // Dev only: a hot-replaced module would otherwise leave a second engine holding the lock.
+    import.meta.hot.dispose(() => {
+      c.stop();
+      client = null;
+    });
+  }
+  return c;
+}
+
+/** Idempotent. A failed start shows up as `status: "error"` in the snapshot. */
+export function startSync(): void {
+  getSyncClient()
+    .start()
+    .catch(() => {
+      // Already logged by the client; the snapshot carries the error state.
+    });
+}

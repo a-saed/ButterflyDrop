@@ -1,0 +1,93 @@
+/* Sync tab motion. 150–250 ms ease-out; everything here is switched off under reduced motion. */
+
+@keyframes sync-fade-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+}
+@keyframes sync-fade-out {
+    from { opacity: 1; }
+    to { opacity: 0; }
+}
+@keyframes sync-rise-in {
+    from { opacity: 0; transform: translateY(6px) scale(0.98); }
+    to { opacity: 1; transform: none; }
+}
+@keyframes sync-card-out {
+    to { opacity: 0; transform: scale(0.96); }
+}
+@keyframes sync-card-highlight {
+    0% { box-shadow: 0 0 0 0 oklch(0.7 0.17 162 / 0.55); }
+    100% { box-shadow: 0 0 0 14px oklch(0.7 0.17 162 / 0); }
+}
+@keyframes sync-draw {
+    to { stroke-dashoffset: 0; }
+}
+@keyframes sync-pop {
+    0% { transform: scale(0.6); opacity: 0; }
+    60% { transform: scale(1.08); opacity: 1; }
+    100% { transform: scale(1); opacity: 1; }
+}
+@keyframes sync-flutter-away {
+    0% { transform: translate(0, 0) rotate(0deg); opacity: 0; }
+    15% { opacity: 1; }
+    100% { transform: translate(46px, -64px) rotate(14deg); opacity: 0; }
+}
+@keyframes sync-float {
+    0%, 100% { transform: translateY(0); }
+    50% { transform: translateY(-5px); }
+}
+
+.sync-fade-in { animation: sync-fade-in 150ms ease-out both; }
+.sync-fade-out { animation: sync-fade-out 150ms ease-out both; }
+.sync-rise-in { animation: sync-rise-in 220ms ease-out both; }
+.sync-card-out { animation: sync-card-out 180ms ease-out both; pointer-events: none; }
+.sync-card-highlight { animation: sync-card-highlight 900ms ease-out 2; }
+.sync-pop { animation: sync-pop 240ms cubic-bezier(0.34, 1.56, 0.64, 1) both; }
+.sync-draw {
+    stroke-dasharray: 1;
+    stroke-dashoffset: 1;
+    animation: sync-draw 250ms ease-out 120ms forwards;
+}
+.sync-draw-circle {
+    stroke-dasharray: 1;
+    stroke-dashoffset: 1;
+    animation: sync-draw 240ms ease-out forwards;
+}
+.sync-flutter-away { animation: sync-flutter-away 1.4s ease-out 250ms both; }
+.sync-float { animation: sync-float 4s ease-in-out infinite; }
+/* Reuses the app's wing-flap keyframes (index.css). */
+.sync-wing-l,
+.sync-wing-r {
+    transform-box: fill-box;
+    animation: wing-flap var(--sync-wing, 1400ms) ease-in-out infinite;
+}
+.sync-wing-l { transform-origin: right center; }
+.sync-wing-r { transform-origin: left center; animation-delay: calc(var(--sync-wing, 1400ms) / 2); }
+.sync-shimmer {
+    animation: warmup-sweep 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .sync-fade-in,
+    .sync-rise-in,
+    .sync-pop,
+    .sync-flutter-away,
+    .sync-float,
+    .sync-wing-l,
+    .sync-wing-r,
+    .sync-shimmer,
+    .sync-card-highlight {
+        animation: none;
+    }
+    .sync-fade-out,
+    .sync-card-out {
+        animation: none;
+        opacity: 0;
+    }
+    .sync-draw,
+    .sync-draw-circle {
+        animation: none;
+        stroke-dashoffset: 0;
+    }
+    .sync-flutter-away { display: none; }
+}

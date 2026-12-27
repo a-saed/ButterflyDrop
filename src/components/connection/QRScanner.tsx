@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Html5Qrcode } from "html5-qrcode";
 import { Button } from "@/components/ui/button";
 import {
@@ -8,31 +8,106 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { ScanLine, AlertCircle } from "lucide-react";
+import { ScanLine, AlertCircle, Camera } from "lucide-react";
 import { toast } from "sonner";
 import { isValidSessionId } from "@/lib/sessionUtils";
 
 interface QRScannerProps {
-  onScanSuccess: (sessionId: string) => void;
+  /** Called with the parsed value: a Drop session id by default, or whatever `parse` returns. */
+  onScanSuccess: (value: string) => void;
   isOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
+  /**
+   * Turns decoded QR text into the value passed to `onScanSuccess`, or null if the code isn't
+   * one we accept. Defaults to Drop's session-id extraction. With a custom parser the scanner
+   * shows no "joining session" toast, since the caller shows its own progress.
+   */
+  parse?: (text: string) => string | null;
+  /**
+   * Render just the camera view in place (no trigger button, no dialog). The camera runs while
+   * `isOpen` is true (default true) and stops when it turns false or the component unmounts.
+   */
+  inline?: boolean;
+  /** Shown in the "not a valid code" toast when `parse` rejects a code. */
+  invalidMessage?: string;
+}
+
+/** Drop's original parsing: a session URL (`#session=…`), a bare id, or `session=…` anywhere. */
+function parseSessionId(decodedText: string): string | null {
+  let sessionId: string | null = null;
+  try {
+    const url = new URL(decodedText);
+    const hash = url.hash.slice(1);
+    const params = new URLSearchParams(hash);
+    sessionId = params.get("session");
+  } catch {
+    if (isValidSessionId(decodedText)) {
+      sessionId = decodedText;
+    } else {
+      const match = decodedText.match(/session[=:]([A-Za-z0-9_-]{8,16})/i);
+      if (match) sessionId = match[1];
+    }
+  }
+  return sessionId && isValidSessionId(sessionId) ? sessionId : null;
 }
 
 export function QRScanner({
   onScanSuccess,
   isOpen: controlledOpen,
   onOpenChange,
+  parse,
+  inline = false,
+  invalidMessage = "This isn't a code from Butterfly Drop",
 }: QRScannerProps) {
   const [internalOpen, setInternalOpen] = useState(false);
-  const isOpen = controlledOpen !== undefined ? controlledOpen : internalOpen;
+  const isOpen =
+    controlledOpen !== undefined ? controlledOpen : inline ? true : internalOpen;
   const setIsOpen = onOpenChange || setInternalOpen;
   const [isScanning, setIsScanning] = useState(false);
+  /** The camera picture is showing (start() resolved). */
+  const [isLive, setIsLive] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const scannerRef = useRef<Html5Qrcode | null>(null);
-  const scannerId = "qr-scanner";
+  // Unique per instance so the header scanner and an inline one never share an element id.
+  const scannerId = `qr-scanner-${useId().replace(/[^A-Za-z0-9_-]/g, "")}`;
   const handledScanRef = useRef(false);
+  // Bumped whenever the camera should stop; a start still in flight checks it and backs out.
+  const runRef = useRef(0);
+  const customParse = parse !== undefined;
+
+  /** Handle one decoded frame; true once a valid code was accepted. */
+  const handleDecoded = (decodedText: string, toastInvalid: boolean) => {
+    if (handledScanRef.current) return;
+    const value = (parse ?? parseSessionId)(decodedText);
+    if (value) {
+      handledScanRef.current = true;
+      if (!customParse) {
+        toast.success("QR code scanned!", {
+          description: `Joining session...`,
+          icon: "🦋",
+        });
+      }
+      stopScanner();
+      if (!inline) setIsOpen(false);
+      onScanSuccess(value);
+    } else if (toastInvalid) {
+      if (customParse) {
+        // One toast at a time: the camera reports the same bad code ~10 times a second.
+        toast.error("That code can't be used here", {
+          id: "qr-invalid",
+          description: invalidMessage,
+        });
+      } else {
+        toast.error("Invalid QR code", {
+          description:
+            "This doesn't appear to be a Butterfly Drop session QR code",
+        });
+      }
+    }
+  };
 
   const stopScanner = async () => {
+    runRef.current++;
     if (scannerRef.current && isScanning) {
       try {
         await scannerRef.current.stop();
@@ -42,6 +117,7 @@ export function QRScanner({
       }
       scannerRef.current = null;
       setIsScanning(false);
+      setIsLive(false);
     }
   };
 
@@ -51,6 +127,7 @@ export function QRScanner({
     }
 
     handledScanRef.current = false;
+    const run = ++runRef.current;
     try {
       setError(null);
       setIsScanning(true);
@@ -98,7 +175,12 @@ export function QRScanner({
         cameraId || { facingMode: "environment" },
         {
           fps: 10,
-          qrbox: { width: 300, height: 300 },
+          qrbox: inline
+            ? (w: number, h: number) => {
+                const side = Math.floor(Math.min(w, h) * 0.72);
+                return { width: side, height: side };
+              }
+            : { width: 300, height: 300 },
           aspectRatio: 1.0,
           disableFlip: false,
           videoConstraints: {
@@ -109,42 +191,7 @@ export function QRScanner({
         },
         (decodedText) => {
           // Guard: library can fire callback repeatedly before stop() completes
-          if (handledScanRef.current) return;
-
-          // Extract session ID from URL
-          let sessionId: string | null = null;
-
-          try {
-            const url = new URL(decodedText);
-            const hash = url.hash.slice(1);
-            const params = new URLSearchParams(hash);
-            sessionId = params.get("session");
-          } catch {
-            if (isValidSessionId(decodedText)) {
-              sessionId = decodedText;
-            } else {
-              const match = decodedText.match(
-                /session[=:]([A-Za-z0-9_-]{8,16})/i,
-              );
-              if (match) sessionId = match[1];
-            }
-          }
-
-          if (sessionId && isValidSessionId(sessionId)) {
-            handledScanRef.current = true;
-            toast.success("QR code scanned!", {
-              description: `Joining session...`,
-              icon: "🦋",
-            });
-            stopScanner();
-            setIsOpen(false);
-            onScanSuccess(sessionId);
-          } else if (!handledScanRef.current) {
-            toast.error("Invalid QR code", {
-              description:
-                "This doesn't appear to be a Butterfly Drop session QR code",
-            });
-          }
+          handleDecoded(decodedText, true);
         },
         (errorMessage) => {
           // Scanning error (not a fatal error, just no QR code detected yet)
@@ -153,6 +200,13 @@ export function QRScanner({
         },
       );
 
+      if (run !== runRef.current) {
+        // Closed while the camera was starting: release it instead of leaving it on.
+        if (scannerRef.current === html5QrCode) scannerRef.current = null;
+        await html5QrCode.stop().catch(() => {});
+        return;
+      }
+      setIsLive(true);
       console.log("✅ Camera started successfully");
     } catch (err) {
       console.error("❌ Error starting scanner:", err);
@@ -233,36 +287,7 @@ export function QRScanner({
           fps: 5,
           qrbox: { width: 300, height: 300 },
         },
-        (decodedText) => {
-          if (handledScanRef.current) return;
-          let sessionId: string | null = null;
-          try {
-            const url = new URL(decodedText);
-            const hash = url.hash.slice(1);
-            const params = new URLSearchParams(hash);
-            sessionId = params.get("session");
-          } catch {
-            if (isValidSessionId(decodedText)) {
-              sessionId = decodedText;
-            } else {
-              const match = decodedText.match(
-                /session[=:]([A-Za-z0-9_-]{8,16})/i,
-              );
-              if (match) sessionId = match[1];
-            }
-          }
-
-          if (sessionId && isValidSessionId(sessionId)) {
-            handledScanRef.current = true;
-            toast.success("QR code scanned!", {
-              description: `Joining session...`,
-              icon: "🦋",
-            });
-            stopScanner();
-            setIsOpen(false);
-            onScanSuccess(sessionId);
-          }
-        },
+        (decodedText) => handleDecoded(decodedText, false),
         () => {},
       );
     } catch (err) {
@@ -300,11 +325,57 @@ export function QRScanner({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen]);
 
+  // Inline: release the camera when switched off or unmounted. Uses refs only, because the
+  // state captured by stopScanner's closure may be stale by the time this runs.
+  useEffect(() => {
+    if (!inline || !isOpen) return;
+    const runs = runRef;
+    const scanner = scannerRef;
+    return () => {
+      runs.current++;
+      const s = scanner.current;
+      scanner.current = null;
+      if (s) void s.stop().then(() => s.clear()).catch(() => {});
+    };
+  }, [inline, isOpen]);
+
   const handleClose = async () => {
     await stopScanner();
     setIsOpen(false);
     setError(null);
   };
+
+  if (inline) {
+    return (
+      <div className="w-full">
+        {error ? (
+          <div
+            role="alert"
+            className="flex min-h-[176px] w-full flex-col items-center justify-center gap-3 rounded-2xl border border-border/60 bg-muted/40 p-6 text-center"
+          >
+            <AlertCircle className="h-6 w-6 text-muted-foreground" aria-hidden />
+            <p className="text-sm text-muted-foreground">{error}</p>
+            <Button variant="outline" size="sm" onClick={startScanner}>
+              Try again
+            </Button>
+          </div>
+        ) : (
+          <div className="relative aspect-square w-full overflow-hidden rounded-2xl border border-border/60 bg-muted/40">
+            <div
+              id={scannerId}
+              className="absolute inset-0 [&_video]:h-full! [&_video]:w-full! [&_video]:object-cover"
+            />
+            {!isLive && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-muted-foreground">
+                <Camera className="h-6 w-6 motion-safe:animate-pulse" aria-hidden />
+                <p className="text-sm">Starting camera…</p>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <>
