@@ -34,6 +34,12 @@ export const CONNECT_TIMEOUT_MS = 30_000;
 /** A `remoteUp` this soon after the attempt the previous one started is ignored (peer-up flood). */
 export const REMOTE_UP_COALESCE_MS = 1_000;
 /**
+ * An attempt that has the answer is spared by `remoteUp` only this long: younger, a peer-up most
+ * likely means just the remote's socket reconnected; older and still not open, the answering
+ * page is probably gone (reload), so start over instead of waiting out CONNECT_TIMEOUT_MS.
+ */
+export const ANSWERED_ATTEMPT_GRACE_MS = 3_000;
+/**
  * All control frames (PING/PONG/BYE and callers' frames) share stream 0. That is safe because a
  * control message's pieces are sent back-to-back synchronously on an ordered channel, so two
  * control messages can never interleave. Chunk data uses the caller's streamId.
@@ -54,6 +60,8 @@ export interface SyncPeerOptions {
 
 interface Conn {
   id: string;
+  /** Date.now() when the attempt began. */
+  startedAt: number;
   pc: RTCPeerConnection;
   dc: Channel | null;
   remoteRequested: boolean;
@@ -157,16 +165,17 @@ export class SyncPeer {
   /**
    * The server says this device just (re-)registered. An offer we sent while it had no socket was
    * dropped, so (offerer only) abandon an attempt that has no answer yet and start over now, with
-   * the backoff reset. Left alone: a connected link, an attempt that already has the answer (its
-   * offer got through; it finishes or times out on its own), and any peer-up within
-   * REMOTE_UP_COALESCE_MS of the attempt the previous one started. The answerer waits for the offer.
+   * the backoff reset. Left alone: a connected link, an attempt younger than
+   * ANSWERED_ATTEMPT_GRACE_MS that already has the answer (its offer got through; let it finish), and any
+   * peer-up within REMOTE_UP_COALESCE_MS of the attempt the previous one started. The answerer
+   * waits for the offer.
    */
   remoteUp(): void {
     if (this.closed || !this.offerer || this._state === "connected") return;
     this.online = true; // it registered, so it is reachable through the server
     const c = this.conn;
-    if (c?.remoteRequested) return;
     const now = Date.now();
+    if (c?.remoteRequested && now - c.startedAt < ANSWERED_ATTEMPT_GRACE_MS) return;
     const recent = this.lastRemoteUpAt !== null && now - this.lastRemoteUpAt < REMOTE_UP_COALESCE_MS;
     if (recent && (c || this.retryTimer)) return; // that attempt (or its retry) is still on its way
     this.lastRemoteUpAt = now;
@@ -241,6 +250,7 @@ export class SyncPeer {
     const pc = this.createPc();
     const c: Conn = {
       id,
+      startedAt: Date.now(),
       pc,
       dc: null,
       remoteRequested: false,

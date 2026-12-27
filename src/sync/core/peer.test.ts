@@ -512,6 +512,37 @@ describe("SyncPeer", () => {
       expect(net.pcs).toHaveLength(2);
     });
 
+    it("an answered attempt that still hasn't opened after 3 s is replaced on peer-up (answerer reloaded)", async () => {
+      let release: (() => void) | null = null;
+      net.onCreate = (pc) =>
+        queueMicrotask(() => {
+          const pair = pc.channelPair;
+          if (!pair || release) return;
+          const open = pair.open;
+          pair.open = () => void (release = open); // the first link never opens
+        });
+      pa.setOnline(true);
+      pb.setOnline(true);
+      await settle(() => release !== null);
+      expect(pa.state).toBe("connecting");
+      await vi.advanceTimersByTimeAsync(3000);
+      // The answerer reloads: a fresh SyncPeer with the same identity takes over its signaling.
+      const pb2 = new SyncPeer({
+        identity: b,
+        remote: trusted(a),
+        signal: router.signal(b.deviceId),
+        createPc: net.createPc,
+        onFrame: () => {},
+      });
+      router.peers.set(b.deviceId, pb2);
+      pb2.setOnline(true);
+      pa.remoteUp();
+      expect(net.pcs[0].connectionState).toBe("closed");
+      await settle(() => pa.state === "connected" && pb2.state === "connected"); // no 30 s timeout
+      expect(net.pcs).toHaveLength(4);
+      pb2.close();
+    });
+
     it("a peer-up flood with no answer is coalesced (≤ 1 new attempt per second)", async () => {
       router.setDrop(() => true); // the answerer never hears the offers
       pb.setOnline(true);

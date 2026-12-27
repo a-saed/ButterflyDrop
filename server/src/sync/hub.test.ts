@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { SyncHub, type HubConn } from "./hub.js";
+import { SyncHub, verifyRegisterProof as realVerify, type HubConn } from "./hub.js";
 import { TokenBucket } from "./rateLimit.js";
 import {
   createIdentity,
@@ -577,30 +577,72 @@ describe("register races", () => {
     expect(b.sent).toHaveLength(before); // no presence, no peer-up
   });
 
-  it("two sockets registering the same id at once: the later one wins, the earlier is closed", async () => {
-    const b = await connect(idB, [idA.deviceId]);
-    const [first, second] = [new FakeConn(), new FakeConn()];
-    const msgs = [];
-    for (const conn of [first, second]) {
-      hub.attach(conn);
-      await hub.handle(conn, { type: "sync-hello" });
-      const nonce = conn.last("sync-challenge")!.nonce as string;
-      const sig = await signJson(idA, { t: "sync-register", deviceId: idA.deviceId, publicKey: idA.publicKeySpki, nonce });
-      msgs.push({
-        type: "sync-register", deviceId: idA.deviceId, publicKey: idA.publicKeySpki,
-        name: "A", platform: P, trusted: [idB.deviceId], nonce, sig,
+  for (const order of ["first", "second"] as const) {
+    it(`two sockets registering the same id at once: the last to finish verifying wins (${order} finishes last)`, async () => {
+      // Real verification, but each socket's result is released by the test, in a chosen order.
+      const gates = new Map<string, () => void>();
+      hub = new SyncHub({
+        now: clock.now,
+        setTimer: clock.setTimer,
+        clearTimer: clock.clearTimer,
+        verifyRegister: async (r) => {
+          const ok = await realVerify(r);
+          if (r.deviceId === idA.deviceId) await new Promise<void>((res) => gates.set(r.nonce, res));
+          return ok;
+        },
       });
-    }
-    await Promise.all([hub.handle(first, msgs[0]), hub.handle(second, msgs[1])]);
-    expect(first.closed).toEqual([[4001, "replaced"]]);
-    expect(second.closed).toEqual([]);
-    expect(hub.stats().devices).toBe(2);
-    await hub.handle(b, { type: "sync-signal", to: idA.deviceId, payload: "x" });
-    expect(second.last("sync-signal")).toEqual({ type: "sync-signal", from: idB.deviceId, payload: "x" });
-    expect(first.ofType("sync-signal")).toHaveLength(0);
-    // the replaced socket can't act as the device any more
-    await hub.handle(first, { type: "sync-signal", to: idB.deviceId, payload: "y" });
-    expect(first.last("sync-error")).toEqual({ type: "sync-error", code: "not-registered" });
+      const b = await connect(idB, [idA.deviceId]);
+      const conns = { first: new FakeConn(), second: new FakeConn() };
+      const pending: Promise<void>[] = [];
+      const nonces: Record<string, string> = {};
+      for (const k of ["first", "second"] as const) {
+        const conn = conns[k];
+        hub.attach(conn);
+        await hub.handle(conn, { type: "sync-hello" });
+        const nonce = (nonces[k] = conn.last("sync-challenge")!.nonce as string);
+        const sig = await signJson(idA, { t: "sync-register", deviceId: idA.deviceId, publicKey: idA.publicKeySpki, nonce });
+        pending.push(hub.handle(conn, {
+          type: "sync-register", deviceId: idA.deviceId, publicKey: idA.publicKeySpki,
+          name: "A", platform: P, trusted: [idB.deviceId], nonce, sig,
+        }));
+      }
+      while (gates.size < 2) await new Promise((r) => setTimeout(r, 1));
+      const loserKey = order === "first" ? "second" : "first";
+      const [winner, loser] = [conns[order], conns[loserKey]];
+      gates.get(nonces[loserKey])!();
+      await new Promise((r) => setTimeout(r, 1));
+      gates.get(nonces[order])!();
+      await Promise.all(pending);
+
+      expect(loser.closed).toEqual([[4001, "replaced"]]);
+      expect(winner.closed).toEqual([]);
+      expect(hub.stats().devices).toBe(2);
+      await hub.handle(b, { type: "sync-signal", to: idA.deviceId, payload: "x" });
+      expect(winner.last("sync-signal")).toEqual({ type: "sync-signal", from: idB.deviceId, payload: "x" });
+      expect(loser.ofType("sync-signal")).toHaveLength(0);
+      // the replaced socket can't act as the device any more…
+      await hub.handle(loser, { type: "sync-signal", to: idB.deviceId, payload: "y" });
+      expect(loser.last("sync-error")).toEqual({ type: "sync-error", code: "not-registered" });
+      // …and its detach doesn't take the device offline
+      const presenceBefore = b.ofType("sync-presence").length;
+      hub.detach(loser);
+      clock.advance(60_000);
+      expect(hub.stats().devices).toBe(2);
+      expect(b.ofType("sync-presence")).toHaveLength(presenceBefore);
+      expect(online(b)).toEqual([idA.deviceId]);
+    });
+  }
+
+  it("attaching a connection twice doesn't reset it", async () => {
+    const a = await connect(idA, []);
+    const nonce = a.last("sync-challenge")!.nonce;
+    hub.attach(a);
+    await hub.handle(a, { type: "sync-hello" });
+    expect(a.last("sync-challenge")!.nonce).toBe(nonce);
+    a.sent.length = 0;
+    await hub.handle(a, { type: "sync-trust", trusted: [] });
+    expect(a.ofType("sync-error")).toHaveLength(0); // still registered
+    expect(hub.stats().devices).toBe(1);
   });
 
   it("replacing a connection closes the invites it was part of", async () => {

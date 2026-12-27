@@ -15,6 +15,23 @@ export interface HubOptions {
   joinedInviteTtlMs?: number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (h: unknown) => void;
+  /** Checks a registration (id bound to the key, signature over the nonce). Tests inject one to order completions. */
+  verifyRegister?: (r: RegisterProof) => Promise<boolean>;
+}
+
+export interface RegisterProof {
+  deviceId: string;
+  publicKey: string;
+  nonce: string;
+  sig: string;
+}
+
+/** The default `verifyRegister`. */
+export async function verifyRegisterProof({ deviceId, publicKey, nonce, sig }: RegisterProof): Promise<boolean> {
+  return (
+    (await deviceIdFromSpki(publicKey)) === deviceId &&
+    (await verifyJson(publicKey, { t: "sync-register", deviceId, publicKey, nonce }, sig))
+  );
 }
 
 type Msg = { type: string } & Record<string, unknown>;
@@ -71,6 +88,7 @@ export class SyncHub {
   private readonly joinedInviteTtlMs: number;
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
   private readonly clearTimer: (h: unknown) => void;
+  private readonly verifyRegister: (r: RegisterProof) => Promise<boolean>;
 
   private readonly conns = new Map<HubConn, ConnState>();
   private readonly devices = new Map<string, Device>();
@@ -85,9 +103,11 @@ export class SyncHub {
     this.joinedInviteTtlMs = opts.joinedInviteTtlMs ?? 120_000;
     this.setTimer = opts.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimer = opts.clearTimer ?? ((h) => clearTimeout(h as ReturnType<typeof setTimeout>));
+    this.verifyRegister = opts.verifyRegister ?? verifyRegisterProof;
   }
 
   attach(conn: HubConn): void {
+    if (this.conns.has(conn)) return; // attaching twice must not reset a registered connection
     this.conns.set(conn, {
       nonce: randomBytes(32).toString("base64url"),
       registering: false,
@@ -175,12 +195,13 @@ export class SyncHub {
     }
     if (nonce !== st.nonce) return this.error(conn, "bad-signature");
 
+    // Concurrent registrations of one deviceId on different sockets verify in parallel and may
+    // finish in either order. The rule is "last to finish verification wins": it replaces whatever
+    // connection holds the id (closing it with 4001), so exactly one connection stays registered.
     st.registering = true;
     let ok = false;
     try {
-      ok =
-        (await deviceIdFromSpki(publicKey)) === deviceId &&
-        (await verifyJson(publicKey, { t: "sync-register", deviceId, publicKey, nonce }, sig));
+      ok = await this.verifyRegister({ deviceId, publicKey, nonce, sig });
     } finally {
       st.registering = false;
     }

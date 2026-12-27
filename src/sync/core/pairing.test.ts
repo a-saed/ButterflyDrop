@@ -25,6 +25,8 @@ interface Side {
   session: PairingSession;
   trusted: TrustedDevice[];
   states: PairingState[];
+  inject: (msg: object) => void;
+  dropOutgoing: (type: string) => void;
 }
 
 async function side(
@@ -34,13 +36,14 @@ async function side(
   opts: { start?: boolean; startTimeoutMs?: number; delayTrust?: Promise<void> } = {},
 ): Promise<Side> {
   const identity = await createIdentity(name, platform);
+  let sockets!: ReturnType<typeof hubSocketFactory>;
   const db = createMemorySyncDb();
   const ids: string[] = [];
   const signal = new SyncSignal({
     url: "ws://fake",
     identity,
     getTrusted: () => ids,
-    createSocket: hubSocketFactory(hub),
+    createSocket: (sockets = hubSocketFactory(hub)),
     backoff: () => 1,
   });
   const trusted: TrustedDevice[] = [];
@@ -66,7 +69,15 @@ async function side(
     signal.start();
     await waitFor(() => online);
   }
-  return { identity, db, signal, session, trusted, states };
+  /** Feed a raw server message to the current socket. */
+  const inject = (msg: object) => sockets.sockets.at(-1)!.onmessage?.({ data: JSON.stringify(msg) });
+  /** Swallow outgoing messages of one type on the current socket. */
+  const dropOutgoing = (type: string) => {
+    const sock = sockets.sockets.at(-1)!;
+    const send = sock.send.bind(sock);
+    sock.send = (d: string) => (JSON.parse(d).type === type ? undefined : send(d));
+  };
+  return { identity, db, signal, session, trusted, states, inject, dropOutgoing };
 }
 
 const phase = (s: Side) => s.session.state.phase;
@@ -436,6 +447,44 @@ describe("PairingSession while the server is unreachable", () => {
     await waitFor(() => phase(a) === "done");
     await new Promise((r) => setTimeout(r, 10));
     expect(a.states.some((s) => s.phase === "error")).toBe(false);
+    stop(a, b);
+  });
+});
+
+describe("PairingSession when the server rate-limits", () => {
+  it("a rate-limited invite create fails at once with rate-limited, not after the start timeout", async () => {
+    const hub = new SyncHub();
+    const a = await side(hub, "Laptop");
+    for (let i = 0; i < 5; i++) {
+      a.session.startInvite();
+      await waitFor(() => phase(a) === "showing");
+      a.session.cancel();
+    }
+    const t0 = Date.now();
+    a.session.startInvite();
+    await waitFor(() => phase(a) === "error", 1000);
+    expect(a.session.state).toEqual({ phase: "error", code: "rate-limited" });
+    expect(Date.now() - t0).toBeLessThan(1000);
+    stop(a);
+  });
+
+  it("a rate-limited reply while joining fails the join; one while showing changes nothing", async () => {
+    const hub = new SyncHub();
+    const a = await side(hub, "Laptop");
+    const b = await side(hub, "Phone");
+    a.session.startInvite();
+    await waitFor(() => phase(a) === "showing");
+    const link = (a.session.state as Extract<PairingState, { phase: "showing" }>).link;
+    a.inject({ type: "sync-error", code: "rate-limited" });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(phase(a)).toBe("showing");
+
+    b.dropOutgoing("sync-invite-join"); // the server never sees the join…
+    b.session.join(link);
+    expect(phase(b)).toBe("joining");
+    b.inject({ type: "sync-error", code: "rate-limited" }); // …and answers rate-limited
+    await waitFor(() => phase(b) === "error", 1000);
+    expect(b.session.state).toEqual({ phase: "error", code: "rate-limited" });
     stop(a, b);
   });
 });

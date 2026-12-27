@@ -12,7 +12,16 @@ export interface PeerIntro {
   platform: Platform;
   nonce: string;
 }
-export type PairingErrorCode = "expired" | "used" | "unknown" | "mismatch" | "network" | "cancelled" | "self";
+export type PairingErrorCode =
+  | "expired"
+  | "used"
+  | "unknown"
+  | "mismatch"
+  | "network"
+  | "cancelled"
+  | "self"
+  /** The server is refusing requests for now (too many invites); try again in a little while. */
+  | "rate-limited";
 export type PairingState =
   | { phase: "idle" }
   | { phase: "creating" }
@@ -131,6 +140,7 @@ export class PairingSession {
       s.on("invite-signal", (e) => this.enqueue(() => this.onPayload(e))),
       s.on("invite-error", (e) => this.enqueue(() => this.onError(e))),
       s.on("invite-closed", (e) => this.enqueue(() => this.onClosed(e))),
+      s.on("server-error", (e) => this.enqueue(() => this.onServerError(e))),
     );
   }
 
@@ -278,6 +288,15 @@ export class PairingSession {
       const code = e.code === "expired" || e.code === "used" || e.code === "unknown" ? e.code : "network";
       this.fail(code, false);
     }
+  }
+
+  /**
+   * The server dropped a request as rate-limited. `sync-error` names no request, so while a
+   * create/join is outstanding assume it was ours and fail now instead of at the start timeout.
+   */
+  private onServerError(e: SignalEvents["server-error"]): void {
+    const ph = this._state.phase;
+    if (e.code === "rate-limited" && (ph === "creating" || ph === "joining")) this.fail("rate-limited", false);
   }
 
   private onClosed(e: SignalEvents["invite-closed"]): void {

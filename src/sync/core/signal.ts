@@ -14,6 +14,8 @@ export interface SignalEvents {
   "invite-signal": { inviteId: string; payload: unknown };
   "invite-error": { inviteId: string; code: string };
   "invite-closed": { inviteId: string };
+  /** A `sync-error` while registered ("rate-limited", "bad-message", …). It names no request. */
+  "server-error": { code: string };
 }
 
 export interface SocketLike {
@@ -220,7 +222,11 @@ export class SyncSignal {
         this.setState("online");
         return;
       case "sync-error":
-        if (this.current !== "online" && msg.code === "bad-signature") this.fail(s);
+        if (this.current !== "online") {
+          if (msg.code === "bad-signature") this.fail(s);
+        } else if (typeof msg.code === "string") {
+          this.emit("server-error", { code: msg.code });
+        }
         return;
       case "sync-presence":
         this.emit("presence", msg.online as string[]);

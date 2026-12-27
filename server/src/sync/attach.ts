@@ -20,11 +20,15 @@ export interface OtherTraffic {
   onClose?(ws: WebSocket, clientIp: string | undefined): void;
 }
 
-/** First hop of `X-Forwarded-For` (set by Render's proxy), else the socket's peer address. Logging only. */
+/**
+ * The last `X-Forwarded-For` hop, the one our proxy (Render) appended, else the socket's peer
+ * address. Earlier hops come from the client and can be forged. Logging only.
+ */
 export function clientIp(req: IncomingMessage): string | undefined {
   const xff = req.headers["x-forwarded-for"];
-  const first = (Array.isArray(xff) ? xff[0] : xff)?.split(",")[0]?.trim();
-  return first || req.socket.remoteAddress;
+  const raw = Array.isArray(xff) ? xff.join(",") : xff;
+  const last = raw?.split(",").map((h) => h.trim()).filter(Boolean).at(-1);
+  return last || req.socket.remoteAddress;
 }
 
 function isSyncMessage(m: unknown): m is { type: string } & Record<string, unknown> {
