@@ -1,6 +1,7 @@
 import { WebSocketServer, WebSocket } from "ws";
 import { createServer, type IncomingMessage, type ServerResponse } from "http";
-import { SyncHub, type HubConn } from "./sync/hub.js";
+import { SyncHub } from "./sync/hub.js";
+import { attachSyncHub, WSS_OPTIONS } from "./sync/attach.js";
 import type {
   SignalingMessage,
   Session,
@@ -664,12 +665,7 @@ const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse
 });
 
 // Create WebSocket server with production-ready configuration
-const wss = new WebSocketServer({
-  server: httpServer,
-  perMessageDeflate: false, // Disable for better performance
-  clientTracking: true,
-  maxPayload: 64 * 1024,
-});
+const wss = new WebSocketServer({ server: httpServer, ...WSS_OPTIONS });
 
 // Start HTTP server on all interfaces (0.0.0.0) for LAN access
 httpServer.listen(PORT, "0.0.0.0", () => {
@@ -682,42 +678,14 @@ httpServer.listen(PORT, "0.0.0.0", () => {
   console.log(`🌐 Listening on all network interfaces (0.0.0.0)`);
 });
 
-wss.on("connection", (ws: WebSocket, req: IncomingMessage) => {
-  const clientIp = req.socket.remoteAddress;
-  console.log(`New WebSocket connection from ${clientIp}`);
-
-  const hubConn: HubConn = {
-    send: (msg) => {
-      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
-    },
-    close: (code, reason) => ws.close(code, reason),
-  };
-  syncHub.attach(hubConn);
-
-  ws.on("message", (data: Buffer) => {
-    try {
-      const message: SignalingMessage = JSON.parse(data.toString());
-      if (typeof message?.type === "string" && message.type.startsWith("sync-")) {
-        // Sync payloads are deliberately not logged.
-        void syncHub.handle(hubConn, message as never);
-        return;
-      }
-      handleMessage(ws, message);
-    } catch (error: unknown) {
-      console.error("Failed to parse message:", error);
-      ws.send(
-        JSON.stringify({
-          type: "error",
-          sessionId: "",
-          error: "Invalid message format",
-        }),
-      );
-    }
-  });
-
-  ws.on("close", () => {
+// Sync messages go to the hub; everything else is Drop's session signaling, handled here.
+attachSyncHub(wss, syncHub, {
+  onConnection: (_ws, clientIp) => {
+    console.log(`New WebSocket connection from ${clientIp}`);
+  },
+  onMessage: (ws, message) => handleMessage(ws, message as SignalingMessage),
+  onClose: (ws, clientIp) => {
     console.log(`WebSocket connection closed from ${clientIp}`);
-    syncHub.detach(hubConn);
     // Clean up sessions where this connection was a peer
     for (const [sessionId, session] of sessions.entries()) {
       if (!session.peers) continue;
@@ -779,11 +747,7 @@ wss.on("connection", (ws: WebSocket, req: IncomingMessage) => {
         session.receiver = undefined;
       }
     }
-  });
-
-  ws.on("error", (error: Error) => {
-    console.error("WebSocket error:", error);
-  });
+  },
 });
 
 // Graceful shutdown
