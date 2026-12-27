@@ -38,6 +38,16 @@ async function advance(ms: number, step = 1000): Promise<void> {
   }
 }
 
+/** Advance fake time in 1 s steps until `cond` holds (or fail after `maxMs`). */
+async function advanceUntil(cond: () => boolean, maxMs: number): Promise<void> {
+  for (let t = 0; t <= maxMs; t += 1000) {
+    await settle();
+    if (cond()) return;
+    await vi.advanceTimersByTimeAsync(1000);
+  }
+  throw new Error("advanceUntil: condition not met");
+}
+
 /** A shared Web Locks stand-in (two "tabs" of one browser). */
 function fakeLocks(): LockFn {
   const held = new Set<string>();
@@ -167,7 +177,9 @@ describe("SyncClient", () => {
     const b2 = side({ db: b.db });
     await startAll(a2, b2);
     expect(snap(a2).self?.deviceId).toBe(snap(a).self?.deviceId);
-    await settle(() => linked(a2, b2));
+    // If a2 registers while b is still in the hub's 12 s offline grace, a2's first offer is
+    // dropped (b has no socket yet) and the link only comes up after the 30 s connect timeout.
+    await advanceUntil(() => linked(a2, b2), 40_000);
   });
 
   it("keeps an open link when presence drops", async () => {
