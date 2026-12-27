@@ -1,0 +1,482 @@
+import type { SyncDb, TrustedDevice } from "./db";
+import {
+  createIdentity,
+  defaultDeviceName,
+  detectPlatform,
+  keyFingerprint,
+  type Identity,
+  type Platform,
+} from "./identity";
+import { PairingSession, type PairingState } from "./pairing";
+import { SyncPeer, type ControlFrame, type LinkState } from "./peer";
+import type { LinkPath } from "./peerLogic";
+import { SyncSignal, type ServerState, type SocketLike } from "./signal";
+import { onSpeedReply, runSpeedTest, SpeedTestReceiver, type SpeedResult } from "./speedTest";
+
+export type { SpeedResult };
+
+export interface DeviceView {
+  deviceId: string;
+  name: string;
+  platform: Platform;
+  trustedAt: number;
+  lastSeenAt: number | null;
+  /** Listed by the server as online, or reachable right now over an open link. */
+  online: boolean;
+  link: LinkState;
+  path: LinkPath | null;
+  rttMs: number | null;
+}
+
+export interface SyncSnapshot {
+  status: "starting" | "other-tab" | "ready" | "unsupported";
+  server: ServerState;
+  self: { deviceId: string; name: string; platform: Platform; fingerprint: string } | null;
+  /** Sorted: connected first, then online, then by lastSeenAt (most recent first). */
+  devices: DeviceView[];
+  pairing: PairingState;
+}
+
+/** The subset of `navigator.locks.request` the client uses. */
+export type LockFn = (
+  name: string,
+  opts: { ifAvailable?: boolean },
+  cb: (lock: unknown | null) => Promise<void>,
+) => Promise<void>;
+
+export interface SyncClientOptions {
+  db: SyncDb;
+  signalUrl: string;
+  origin: string;
+  createSocket?: (url: string) => SocketLike;
+  createPc?: () => RTCPeerConnection;
+  /** Defaults to `navigator.locks.request`; without Web Locks the client runs unlocked. */
+  lock?: LockFn;
+  /** Defaults to checking `crypto.subtle`, `indexedDB` and `RTCPeerConnection`. */
+  isSupported?: () => boolean;
+}
+
+export const ENGINE_LOCK = "butterfly-sync-engine";
+export const DEFAULT_SPEED_TEST_BYTES = 64 * 1024 * 1024;
+export const MAX_NAME_LENGTH = 40;
+/** lastSeenAt is refreshed this often for connected devices, and persisted at most this often. */
+export const LAST_SEEN_PERSIST_MS = 60_000;
+
+const IDLE: PairingState = { phase: "idle" };
+
+function defaultIsSupported(): boolean {
+  return (
+    typeof globalThis.crypto?.subtle !== "undefined" &&
+    typeof indexedDB !== "undefined" &&
+    typeof RTCPeerConnection !== "undefined"
+  );
+}
+
+function defaultLock(): LockFn | null {
+  const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
+  if (!locks) return null;
+  return async (name, opts, cb) => {
+    await locks.request(name, opts, cb as (l: Lock | null) => Promise<void>);
+  };
+}
+
+function localPlatform(): Platform {
+  if (typeof navigator === "undefined") return detectPlatform("");
+  return detectPlatform(navigator.userAgent, {
+    brave: "brave" in navigator,
+    maxTouchPoints: navigator.maxTouchPoints,
+  });
+}
+
+interface Entry {
+  device: TrustedDevice;
+  peer: SyncPeer;
+  receiver: SpeedTestReceiver;
+  unsub: () => void;
+  wasConnected: boolean;
+  lastPersistAt: number;
+  persistPending: boolean;
+}
+
+/**
+ * The sync engine for one tab: identity, server connection, pairing, and one SyncPeer per
+ * trusted device. UI reads it through `subscribe`/`getSnapshot` (useSyncExternalStore).
+ */
+export class SyncClient {
+  private readonly opts: SyncClientOptions;
+  private readonly listeners = new Set<() => void>();
+  private readonly entries = new Map<string, Entry>();
+  private readonly presence = new Set<string>();
+
+  private snap: SyncSnapshot = { status: "starting", server: "offline", self: null, devices: [], pairing: IDLE };
+  private status: SyncSnapshot["status"] = "starting";
+  private server: ServerState = "offline";
+  private identity: Identity | null = null;
+  private fingerprint = "";
+  private signal: SyncSignal | null = null;
+  private pairing: PairingSession | null = null;
+  private pairingUnsub: (() => void) | null = null;
+  private tick: ReturnType<typeof setInterval> | null = null;
+  private started: Promise<void> | null = null;
+  private stopped = false;
+  private releaseLock: (() => void) | null = null;
+
+  constructor(opts: SyncClientOptions) {
+    this.opts = opts;
+  }
+
+  // ── store contract ─────────────────────────────────────────────────────
+
+  getSnapshot = (): SyncSnapshot => this.snap;
+
+  subscribe = (fn: () => void): (() => void) => {
+    this.listeners.add(fn);
+    return () => void this.listeners.delete(fn);
+  };
+
+  // ── lifecycle ──────────────────────────────────────────────────────────
+
+  /** Resolves once the client is ready, or reports "other-tab"/"unsupported". Not restartable after stop(). */
+  start(): Promise<void> {
+    this.started ??= this.boot();
+    return this.started;
+  }
+
+  stop(): void {
+    if (this.stopped) return;
+    this.stopped = true;
+    if (this.tick) clearInterval(this.tick);
+    this.tick = null;
+    for (const e of this.entries.values()) {
+      this.flushLastSeen(e, true);
+      e.unsub();
+      e.peer.close();
+    }
+    this.entries.clear();
+    this.presence.clear();
+    this.pairingUnsub?.();
+    this.pairing?.dispose();
+    this.pairing = null;
+    this.signal?.stop();
+    this.signal = null;
+    this.releaseLock?.();
+    this.releaseLock = null;
+    this.server = "offline";
+    this.changed();
+  }
+
+  private async boot(): Promise<void> {
+    if (!(this.opts.isSupported ?? defaultIsSupported)()) {
+      this.status = "unsupported";
+      this.changed();
+      return;
+    }
+    const lock = this.opts.lock ?? defaultLock();
+    if (lock) {
+      const granted = await this.acquire(lock, true);
+      if (this.stopped) return;
+      if (!granted) {
+        this.status = "other-tab";
+        this.changed();
+        // Take over in the background once the other tab lets go.
+        void this.acquire(lock, false).then((ok) => {
+          if (ok && !this.stopped) return this.run();
+        }).catch((err) => console.error("[sync] engine failed to start", err));
+        return;
+      }
+    }
+    await this.run();
+  }
+
+  /** Resolves true once the lock is held (until stop()), false if `ifAvailable` and taken. */
+  private acquire(lock: LockFn, ifAvailable: boolean): Promise<boolean> {
+    return new Promise<boolean>((resolve, reject) => {
+      lock(ENGINE_LOCK, ifAvailable ? { ifAvailable: true } : {}, async (l) => {
+        if (!l) return resolve(false);
+        if (this.stopped) return resolve(false);
+        resolve(true);
+        await new Promise<void>((r) => (this.releaseLock = r));
+      }).catch(reject);
+    });
+  }
+
+  private async run(): Promise<void> {
+    const { db } = this.opts;
+    let identity = await db.getIdentity();
+    if (!identity) {
+      identity = await createIdentity(defaultDeviceName(localPlatform()), localPlatform());
+      await db.putIdentity(identity);
+    }
+    const fingerprint = await keyFingerprint(identity.publicKeySpki);
+    const devices = await db.listTrusted();
+    if (this.stopped) return;
+
+    this.identity = identity;
+    this.fingerprint = fingerprint;
+    const signal = new SyncSignal({
+      url: this.opts.signalUrl,
+      identity,
+      getTrusted: () => [...this.entries.keys()],
+      createSocket: this.opts.createSocket,
+    });
+    this.signal = signal;
+    signal.on("state", (s) => this.onServerState(s));
+    signal.on("presence", (ids) => this.onPresence(ids));
+    signal.on("signal", ({ from, payload }) => {
+      const e = this.entries.get(from);
+      if (e) void e.peer.handleSignal(payload); // unknown or removed devices are ignored
+    });
+    for (const d of devices) this.addDevice(d);
+    this.newPairing();
+    this.tick = setInterval(() => this.onTick(), LAST_SEEN_PERSIST_MS);
+    this.status = "ready";
+    signal.start();
+    this.changed();
+  }
+
+  // ── actions ────────────────────────────────────────────────────────────
+
+  startInvite(): void {
+    this.pairing?.startInvite();
+  }
+  joinLink(link: string): void {
+    this.pairing?.join(link);
+  }
+  confirmPairing(): void {
+    this.pairing?.confirm();
+  }
+  cancelPairing(): void {
+    this.pairing?.cancel();
+  }
+  /** Back to idle after done/error (cancels anything in progress). */
+  resetPairing(): void {
+    if (!this.pairing) return;
+    this.pairing.cancel();
+    this.newPairing();
+    this.changed();
+  }
+
+  async renameSelf(name: string): Promise<void> {
+    const n = name.trim();
+    if (n.length < 1 || n.length > MAX_NAME_LENGTH) {
+      throw new RangeError(`Device name must be 1–${MAX_NAME_LENGTH} characters`);
+    }
+    const id = this.identity;
+    if (!id) throw new Error("Sync is not running");
+    // Mutated in place: the signal, pairing session and peers share this object. The server
+    // learns the new name on the next registration (SyncSignal has no re-announce message).
+    id.name = n;
+    this.changed();
+    await this.opts.db.putIdentity(id);
+  }
+
+  async removeDevice(deviceId: string): Promise<void> {
+    const e = this.entries.get(deviceId);
+    if (!e) return;
+    this.entries.delete(deviceId);
+    this.presence.delete(deviceId);
+    e.unsub();
+    e.peer.close();
+    this.signal?.updateTrust();
+    this.changed();
+    await this.opts.db.removeTrusted(deviceId);
+  }
+
+  runSpeedTest(deviceId: string, bytes = DEFAULT_SPEED_TEST_BYTES, onProgress?: (sent: number) => void): Promise<SpeedResult> {
+    const e = this.entries.get(deviceId);
+    if (!e) return Promise.reject(new Error("That device isn't paired"));
+    return runSpeedTest(e.peer, bytes, onProgress);
+  }
+
+  // ── devices ────────────────────────────────────────────────────────────
+
+  private addDevice(d: TrustedDevice): void {
+    const id = this.identity!;
+    const signal = this.signal!;
+    const deviceId = d.deviceId;
+    const peer = new SyncPeer({
+      identity: id,
+      remote: d,
+      signal,
+      createPc: this.opts.createPc,
+      onFrame: (f) => this.onFrame(deviceId, f),
+      onChunk: (s, p) => this.entries.get(deviceId)?.receiver.onChunk(s, p),
+    });
+    const receiver = new SpeedTestReceiver((f) => peer.sendControl(f));
+    const entry: Entry = {
+      device: { ...d },
+      peer,
+      receiver,
+      unsub: () => {},
+      wasConnected: false,
+      lastPersistAt: 0,
+      persistPending: false,
+    };
+    entry.unsub = peer.onChange(() => this.onPeerChange(entry));
+    this.entries.set(deviceId, entry);
+    if (this.presence.has(deviceId)) peer.setOnline(true);
+  }
+
+  private async onTrusted(d: TrustedDevice): Promise<void> {
+    await this.opts.db.putTrusted(d);
+    if (this.stopped || !this.identity) return;
+    const old = this.entries.get(d.deviceId);
+    if (old) {
+      // Re-paired: the stored key may have changed, so start from a fresh peer.
+      this.entries.delete(d.deviceId);
+      old.unsub();
+      old.peer.close();
+    }
+    this.addDevice(d);
+    this.signal?.updateTrust();
+    this.changed();
+  }
+
+  private onFrame(deviceId: string, f: ControlFrame): void {
+    const e = this.entries.get(deviceId);
+    if (!e) return;
+    if (e.receiver.onFrame(f)) return;
+    if (onSpeedReply(e.peer, f)) return;
+    // Other control frames belong to later milestones (folders); ignored for now.
+  }
+
+  private onPeerChange(e: Entry): void {
+    if (this.entries.get(e.device.deviceId) !== e) return;
+    const connected = e.peer.state === "connected";
+    if (connected !== e.wasConnected) {
+      e.wasConnected = connected;
+      if (!connected) e.receiver.reset();
+      this.touch(e);
+    }
+    this.changed();
+  }
+
+  private onServerState(s: ServerState): void {
+    this.server = s;
+    if (s !== "online" && this.presence.size > 0) {
+      // We can't see presence without the server; open links stay up regardless.
+      this.presence.clear();
+      for (const e of this.entries.values()) e.peer.setOnline(false);
+    }
+    this.changed();
+  }
+
+  private onPresence(ids: string[]): void {
+    const next = new Set(Array.isArray(ids) ? ids : []);
+    for (const e of this.entries.values()) {
+      const id = e.device.deviceId;
+      const was = this.presence.has(id);
+      const now = next.has(id);
+      if (was === now) continue;
+      if (now) this.presence.add(id);
+      else {
+        this.presence.delete(id);
+        this.touch(e);
+      }
+      e.peer.setOnline(now);
+    }
+    this.changed();
+  }
+
+  private onTick(): void {
+    let any = false;
+    for (const e of this.entries.values()) {
+      if (e.peer.state === "connected") {
+        this.touch(e);
+        any = true;
+      } else if (e.persistPending) {
+        this.flushLastSeen(e, false);
+      }
+    }
+    if (any) this.changed();
+  }
+
+  /** Mark the device as seen now; persist if the last write is at least a minute old. */
+  private touch(e: Entry): void {
+    e.device.lastSeenAt = Date.now();
+    e.persistPending = true;
+    this.flushLastSeen(e, false);
+  }
+
+  private flushLastSeen(e: Entry, force: boolean): void {
+    if (!e.persistPending || this.entries.get(e.device.deviceId) !== e) return;
+    const now = Date.now();
+    if (!force && now - e.lastPersistAt < LAST_SEEN_PERSIST_MS) return;
+    e.persistPending = false;
+    e.lastPersistAt = now;
+    this.opts.db.putTrusted({ ...e.device }).catch((err) => console.error("[sync] could not save last-seen time", err));
+  }
+
+  // ── pairing ────────────────────────────────────────────────────────────
+
+  private newPairing(): void {
+    this.pairingUnsub?.();
+    this.pairing?.dispose();
+    this.pairing = new PairingSession({
+      signal: this.signal!,
+      identity: this.identity!,
+      origin: this.opts.origin,
+      onTrusted: (d) => this.onTrusted(d),
+    });
+    this.pairingUnsub = this.pairing.onChange(() => this.changed());
+  }
+
+  // ── snapshot ───────────────────────────────────────────────────────────
+
+  private build(): SyncSnapshot {
+    const id = this.identity;
+    const self =
+      id && this.status === "ready"
+        ? { deviceId: id.deviceId, name: id.name, platform: id.platform, fingerprint: this.fingerprint }
+        : null;
+    const devices: DeviceView[] = [...this.entries.values()].map(({ device: d, peer }) => ({
+      deviceId: d.deviceId,
+      name: d.name,
+      platform: d.platform,
+      trustedAt: d.trustedAt,
+      lastSeenAt: d.lastSeenAt,
+      online: this.presence.has(d.deviceId) || peer.state === "connected",
+      link: peer.state,
+      path: peer.path,
+      rttMs: peer.rttMs,
+    }));
+    devices.sort(
+      (a, b) =>
+        Number(b.link === "connected") - Number(a.link === "connected") ||
+        Number(b.online) - Number(a.online) ||
+        (b.lastSeenAt ?? -1) - (a.lastSeenAt ?? -1) ||
+        a.name.localeCompare(b.name) ||
+        (a.deviceId < b.deviceId ? -1 : 1),
+    );
+    return {
+      status: this.status,
+      server: this.server,
+      self,
+      devices,
+      pairing: this.pairing?.state ?? IDLE,
+    };
+  }
+
+  /** Rebuild the snapshot; notify only if something visible changed. */
+  private changed(): void {
+    const next = this.build();
+    const prev = this.snap;
+    if (
+      next.status === prev.status &&
+      next.server === prev.server &&
+      next.pairing === prev.pairing &&
+      JSON.stringify(next.self) === JSON.stringify(prev.self) &&
+      JSON.stringify(next.devices) === JSON.stringify(prev.devices)
+    ) {
+      return;
+    }
+    this.snap = next;
+    for (const fn of [...this.listeners]) {
+      try {
+        fn();
+      } catch (err) {
+        console.error("[sync] SyncClient listener threw", err);
+      }
+    }
+  }
+}
