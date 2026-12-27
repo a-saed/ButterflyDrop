@@ -11,6 +11,8 @@ export interface HubOptions {
   now?: () => number;
   graceMs?: number;
   inviteTtlMs?: number;
+  /** Hard cap on a joined invite (the pairing exchange plus both confirms). */
+  joinedInviteTtlMs?: number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (h: unknown) => void;
 }
@@ -40,8 +42,14 @@ interface Invite {
   timer: unknown;
 }
 
-const ID_LEN = 22;
 const MAX_TRUSTED = 500;
+/** deviceId (22 chars of a SHA-256) and inviteId (16 random bytes), both base64url. */
+const ID_RE = /^[A-Za-z0-9_-]{22}$/;
+/** Invite creation: a burst of 5, then one per 12 s — never more than 10 in any minute. */
+const INVITE_BURST = 5;
+const INVITE_REFILL_PER_SEC = 1 / 12;
+
+const isId = (v: unknown): v is string => typeof v === "string" && ID_RE.test(v);
 
 const isStr = (v: unknown, max: number, min = 1): v is string =>
   typeof v === "string" && v.length >= min && v.length <= max;
@@ -50,7 +58,7 @@ function parseTrusted(v: unknown): Set<string> | null {
   if (!Array.isArray(v) || v.length > MAX_TRUSTED) return null;
   const out = new Set<string>();
   for (const id of v) {
-    if (!isStr(id, ID_LEN)) return null;
+    if (!isId(id)) return null;
     out.add(id);
   }
   return out;
@@ -60,6 +68,7 @@ export class SyncHub {
   private readonly now: () => number;
   private readonly graceMs: number;
   private readonly inviteTtlMs: number;
+  private readonly joinedInviteTtlMs: number;
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
   private readonly clearTimer: (h: unknown) => void;
 
@@ -73,6 +82,7 @@ export class SyncHub {
     this.now = opts.now ?? Date.now;
     this.graceMs = opts.graceMs ?? 12_000;
     this.inviteTtlMs = opts.inviteTtlMs ?? 600_000;
+    this.joinedInviteTtlMs = opts.joinedInviteTtlMs ?? 120_000;
     this.setTimer = opts.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimer = opts.clearTimer ?? ((h) => clearTimeout(h as ReturnType<typeof setTimeout>));
   }
@@ -82,7 +92,7 @@ export class SyncHub {
       nonce: randomBytes(32).toString("base64url"),
       registering: false,
       bucket: new TokenBucket(100, 50, this.now),
-      inviteBucket: new TokenBucket(10, 10 / 60, this.now),
+      inviteBucket: new TokenBucket(INVITE_BURST, INVITE_REFILL_PER_SEC, this.now),
       invites: new Set(),
     });
   }
@@ -153,7 +163,7 @@ export class SyncHub {
     if (
       st.deviceId ||
       st.registering ||
-      !isStr(deviceId, ID_LEN, ID_LEN) ||
+      !isId(deviceId) ||
       !isStr(publicKey, 200) ||
       !isStr(name, 64, 0) ||
       typeof platform !== "object" || platform === null || Array.isArray(platform) ||
@@ -263,7 +273,7 @@ export class SyncHub {
   // ── signal relay ───────────────────────────────────────────────────────
 
   private signal(conn: HubConn, from: string, msg: Msg): void {
-    if (!isStr(msg.to, ID_LEN) || msg.payload === undefined) {
+    if (!isId(msg.to) || msg.payload === undefined) {
       return this.error(conn, "bad-message");
     }
     if (!this.mutual(from, msg.to)) return; // silently dropped
@@ -274,7 +284,7 @@ export class SyncHub {
   // ── invites ────────────────────────────────────────────────────────────
 
   private inviteCreate(conn: HubConn, st: ConnState, msg: Msg): void {
-    if (!isStr(msg.inviteId, ID_LEN)) return this.error(conn, "bad-message");
+    if (!isId(msg.inviteId)) return this.error(conn, "bad-message");
     if (!st.inviteBucket.take()) return this.error(conn, "rate-limited");
     const inviteId = msg.inviteId;
     if (this.invites.has(inviteId)) {
@@ -301,7 +311,7 @@ export class SyncHub {
   }
 
   private inviteJoin(conn: HubConn, st: ConnState, msg: Msg): void {
-    if (!isStr(msg.inviteId, ID_LEN)) return this.error(conn, "bad-message");
+    if (!isId(msg.inviteId)) return this.error(conn, "bad-message");
     const inviteId = msg.inviteId;
     const inv = this.invites.get(inviteId);
     if (!inv) {
@@ -314,12 +324,17 @@ export class SyncHub {
     }
     inv.joiner = conn;
     st.invites.add(inviteId);
+    // From here the invite lives as long as the pairing does: it ends on done/cancel (invite-close)
+    // or either side disconnecting, and at the latest `joinedInviteTtlMs` after the join. The
+    // unjoined TTL no longer applies, so a join near the 10-minute mark can't be cut off mid-pairing.
+    this.clearTimer(inv.timer);
+    inv.timer = this.setTimer(() => this.closeInvite(inviteId), this.joinedInviteTtlMs);
     this.send(inv.inviter, { type: "sync-invite-joined", inviteId, role: "inviter" });
     this.send(conn, { type: "sync-invite-joined", inviteId, role: "joiner" });
   }
 
   private inviteSignal(conn: HubConn, msg: Msg): void {
-    if (!isStr(msg.inviteId, ID_LEN) || msg.payload === undefined) {
+    if (!isId(msg.inviteId) || msg.payload === undefined) {
       return this.error(conn, "bad-message");
     }
     const inv = this.invites.get(msg.inviteId);
@@ -329,7 +344,7 @@ export class SyncHub {
   }
 
   private inviteClose(conn: HubConn, msg: Msg): void {
-    if (!isStr(msg.inviteId, ID_LEN)) return this.error(conn, "bad-message");
+    if (!isId(msg.inviteId)) return this.error(conn, "bad-message");
     const inv = this.invites.get(msg.inviteId);
     if (!inv || (conn !== inv.inviter && conn !== inv.joiner)) return;
     this.closeInvite(msg.inviteId, conn);

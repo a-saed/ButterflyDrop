@@ -246,7 +246,7 @@ export class SyncClient {
       const e = this.entries.get(from);
       if (e) void e.peer.handleSignal(payload); // unknown or removed devices are ignored
     });
-    signal.on("peer-up", ({ deviceId }) => this.entries.get(deviceId)?.peer.remoteUp());
+    signal.on("peer-up", ({ deviceId }) => this.onPeerUp(deviceId));
     for (const d of devices) this.addDevice(d);
     this.newPairing();
     this.tick = setInterval(() => this.onTick(), LAST_SEEN_PERSIST_MS);
@@ -404,6 +404,23 @@ export class SyncClient {
       }
       e.peer.setOnline(now);
     }
+    this.changed();
+  }
+
+  /**
+   * A trusted device just registered. That is presence too: record it first, so a later presence
+   * list without it takes it offline (setOnline(false) cancels the offerer's retries) even if the
+   * hub never listed it.
+   */
+  private onPeerUp(deviceId: string): void {
+    const e = this.entries.get(deviceId);
+    if (!e) return; // unknown or removed devices are ignored
+    const was = this.presence.has(deviceId);
+    this.presence.add(deviceId);
+    e.peer.remoteUp();
+    // remoteUp skips a connected link without marking the peer online; do it here, after remoteUp,
+    // so an idle offerer starts exactly one attempt.
+    if (!was) e.peer.setOnline(true);
     this.changed();
   }
 

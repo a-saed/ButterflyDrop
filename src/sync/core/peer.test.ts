@@ -487,6 +487,75 @@ describe("SyncPeer", () => {
       expect(net.pcs).toHaveLength(n);
     });
 
+    it("a peer-up flood during an attempt that already has the answer doesn't tear it down", async () => {
+      // Hold the DataChannel open: both sides have both descriptions ("ICE checking"), not connected yet.
+      let release: (() => void) | null = null;
+      net.onCreate = (pc) =>
+        queueMicrotask(() => {
+          const pair = pc.channelPair;
+          if (!pair || release) return;
+          const open = pair.open;
+          pair.open = () => void (release = open);
+        });
+      pa.setOnline(true);
+      pb.setOnline(true);
+      await settle(() => release !== null);
+      expect(pa.state).toBe("connecting");
+      for (let i = 0; i < 20; i++) {
+        pa.remoteUp();
+        await vi.advanceTimersByTimeAsync(100);
+      }
+      expect(net.pcs).toHaveLength(2);
+      expect(net.pcs[0].connectionState).not.toBe("closed");
+      release!();
+      await settle(bothConnected);
+      expect(net.pcs).toHaveLength(2);
+    });
+
+    it("a peer-up flood with no answer is coalesced (≤ 1 new attempt per second)", async () => {
+      router.setDrop(() => true); // the answerer never hears the offers
+      pb.setOnline(true);
+      for (let i = 0; i < 20; i++) {
+        pa.remoteUp();
+        await vi.advanceTimersByTimeAsync(100);
+      }
+      await settle();
+      expect(net.pcs.length).toBeGreaterThanOrEqual(2);
+      expect(net.pcs.length).toBeLessThanOrEqual(3);
+      expect(net.pcs.slice(0, -1).every((pc) => pc.connectionState === "closed")).toBe(true);
+      // The surviving attempt is the newest; delivering everything (stale offers first) links on it.
+      router.setDrop(null);
+      for (const m of router.held.splice(0)) router.deliver(m);
+      await settle(bothConnected);
+    });
+
+    it("a single peer-up after a quiet second still replaces an unanswered attempt at once", async () => {
+      router.setDrop(() => true);
+      pb.setOnline(true);
+      pa.remoteUp();
+      await settle(() => pa.state === "connecting");
+      await vi.advanceTimersByTimeAsync(1000);
+      pa.remoteUp();
+      expect(net.pcs).toHaveLength(2);
+      expect(net.pcs[0].connectionState).toBe("closed");
+    });
+
+    it("cancels a pending backoff retry (it would otherwise fire later, even after going offline)", async () => {
+      net.failConnections = true;
+      pa.setOnline(true);
+      pb.setOnline(true);
+      await settle(() => pa.state === "idle" && net.pcs.length === 2); // failed → retry due in 1 s
+      net.failConnections = false;
+      pa.remoteUp(); // replaces the pending retry with an attempt now
+      await settle(bothConnected);
+      pa.setOnline(false);
+      net.pcs[2].channelPair!.breakLink();
+      await settle(() => pa.state === "idle");
+      const n = net.pcs.length;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(net.pcs).toHaveLength(n); // offline: nothing retries
+    });
+
     it("after close() → no-op", async () => {
       pa.close();
       pa.remoteUp();

@@ -408,15 +408,210 @@ describe("invites", () => {
     expect(a.ofType("sync-invite-joined").map((m) => m.role)).toEqual(["inviter", "joiner"]);
   });
 
-  it("limits invite creation to 10 per minute", async () => {
+  it("limits invite creation to a burst of 5, then one per 12 s (≤ 10 in any minute)", async () => {
     const a = await connect(idA, []);
-    for (let i = 0; i < 10; i++) await hub.handle(a, { type: "sync-invite-create", inviteId: id() });
-    expect(a.ofType("sync-invite-created")).toHaveLength(10);
-    await hub.handle(a, { type: "sync-invite-create", inviteId: id() });
+    const create = () => hub.handle(a, { type: "sync-invite-create", inviteId: id() });
+    const created = () => a.ofType("sync-invite-created").length;
+    for (let i = 0; i < 6; i++) await create();
+    expect(created()).toBe(5);
     expect(a.last("sync-error")!.code).toBe("rate-limited");
-    clock.advance(6_000);
-    await hub.handle(a, { type: "sync-invite-create", inviteId: id() });
-    expect(a.ofType("sync-invite-created")).toHaveLength(11);
+    // A user retrying a cancelled invite gets one again after a short wait.
+    clock.advance(11_999);
+    await create();
+    expect(created()).toBe(5);
+    clock.advance(1);
+    await create();
+    expect(created()).toBe(6);
+    // Hammering every 500 ms for the rest of the first minute: one more per 12 s, nothing else.
+    for (let t = 12_000; t < 59_500; t += 500) {
+      clock.advance(500);
+      await create();
+    }
+    expect(created()).toBe(9); // at 24, 36 and 48 s
+    clock.advance(1_500);
+    await create();
+    expect(created()).toBe(10); // the next one is due at 60 s: still ≤ 10 in the first minute
+  });
+
+  it("a joined invite outlives the 10-minute TTL while pairing, up to a 2-minute cap", async () => {
+    const a = await connect(idA, []);
+    const b = await connect(idB, []);
+    const inv = id();
+    await hub.handle(a, { type: "sync-invite-create", inviteId: inv });
+    clock.advance(9 * 60_000);
+    await hub.handle(b, { type: "sync-invite-join", inviteId: inv });
+    clock.advance(90_000); // past the original 10-minute expiry
+    expect(hub.stats().invites).toBe(1);
+    expect(a.ofType("sync-invite-closed")).toHaveLength(0);
+    await hub.handle(a, { type: "sync-invite-signal", inviteId: inv, payload: "still here" });
+    expect(b.last("sync-invite-signal")).toEqual({ type: "sync-invite-signal", inviteId: inv, payload: "still here" });
+    clock.advance(30_000 - 1);
+    expect(hub.stats().invites).toBe(1);
+    clock.advance(1); // 2 minutes after the join
+    expect(hub.stats().invites).toBe(0);
+    expect(a.last("sync-invite-closed")).toEqual({ type: "sync-invite-closed", inviteId: inv });
+    expect(b.last("sync-invite-closed")).toEqual({ type: "sync-invite-closed", inviteId: inv });
+    // Nothing else fires later (the cancelled TTL timer included).
+    const sent = a.sent.length + b.sent.length;
+    clock.advance(30 * 60_000);
+    expect(a.sent.length + b.sent.length).toBe(sent);
+  });
+
+  it("a joined invite ends when the pair closes it (done/cancel), not at the cap", async () => {
+    const a = await connect(idA, []);
+    const b = await connect(idB, []);
+    const inv = id();
+    await hub.handle(a, { type: "sync-invite-create", inviteId: inv });
+    await hub.handle(b, { type: "sync-invite-join", inviteId: inv });
+    clock.advance(10_000);
+    await hub.handle(b, { type: "sync-invite-close", inviteId: inv });
+    expect(hub.stats().invites).toBe(0);
+    expect(a.ofType("sync-invite-closed")).toHaveLength(1);
+    clock.advance(5 * 60_000);
+    expect(a.ofType("sync-invite-closed")).toHaveLength(1);
+    expect(b.ofType("sync-invite-closed")).toHaveLength(0);
+  });
+
+  it("an unjoined invite still expires at 10 minutes", async () => {
+    const a = await connect(idA, []);
+    const inv = id();
+    await hub.handle(a, { type: "sync-invite-create", inviteId: inv });
+    clock.advance(600_000);
+    expect(hub.stats().invites).toBe(0);
+  });
+});
+
+describe("id format", () => {
+  const good = () => randomB64url(16);
+  const bad = ["", "abc", "x".repeat(21), "x".repeat(23), "!".repeat(22), "a".repeat(21) + "=", "a".repeat(21) + "/"];
+
+  it("rejects trusted ids that aren't exactly 22 base64url characters", async () => {
+    for (const id of bad) {
+      const a = await connect(idA, [id]);
+      expect(a.last("sync-error")).toEqual({ type: "sync-error", code: "bad-message" });
+      expect(a.ofType("sync-registered")).toHaveLength(0);
+    }
+    const a = await connect(idA, [good()]);
+    for (const id of bad) {
+      a.sent.length = 0;
+      await hub.handle(a, { type: "sync-trust", trusted: [id] });
+      expect(a.sent).toEqual([{ type: "sync-error", code: "bad-message" }]);
+    }
+  });
+
+  it("rejects signal targets and invite ids that aren't exactly 22 base64url characters", async () => {
+    const a = await connect(idA, []);
+    for (const id of bad) {
+      for (const m of [
+        { type: "sync-signal", to: id, payload: {} },
+        { type: "sync-invite-create", inviteId: id },
+        { type: "sync-invite-join", inviteId: id },
+        { type: "sync-invite-signal", inviteId: id, payload: {} },
+        { type: "sync-invite-close", inviteId: id },
+      ]) {
+        a.sent.length = 0;
+        await hub.handle(a, m);
+        expect(a.sent, `${m.type} ${JSON.stringify(id)}`).toEqual([{ type: "sync-error", code: "bad-message" }]);
+      }
+    }
+    expect(hub.stats().invites).toBe(0);
+  });
+});
+
+describe("register races", () => {
+  it("a second register on an already-registered connection is rejected and changes nothing", async () => {
+    const a = await connect(idA, [idB.deviceId]);
+    const b = await connect(idB, [idA.deviceId]);
+    expect(online(a)).toEqual([idB.deviceId]);
+    a.sent.length = 0;
+    // same connection: the same identity again, then a different one, both correctly signed
+    for (const id of [idA, idC]) {
+      await hub.handle(a, { type: "sync-hello" });
+      const nonce = a.last("sync-challenge")!.nonce as string;
+      const sig = await signJson(id, { t: "sync-register", deviceId: id.deviceId, publicKey: id.publicKeySpki, nonce });
+      await hub.handle(a, {
+        type: "sync-register", deviceId: id.deviceId, publicKey: id.publicKeySpki,
+        name: id.name, platform: P, trusted: [], nonce, sig,
+      });
+    }
+    expect(a.ofType("sync-registered")).toHaveLength(0);
+    expect(a.ofType("sync-error").map((m) => m.code)).toEqual(["bad-message", "bad-message"]);
+    expect(hub.stats().devices).toBe(2);
+    expect(online(b)).toEqual([idA.deviceId]);
+    await hub.handle(b, { type: "sync-signal", to: idA.deviceId, payload: 1 });
+    expect(a.last("sync-signal")).toEqual({ type: "sync-signal", from: idB.deviceId, payload: 1 });
+  });
+
+  it("a register sent while the first one is still verifying is rejected", async () => {
+    const conn = new FakeConn();
+    hub.attach(conn);
+    await hub.handle(conn, { type: "sync-hello" });
+    const nonce = conn.last("sync-challenge")!.nonce as string;
+    const sig = await signJson(idA, { t: "sync-register", deviceId: idA.deviceId, publicKey: idA.publicKeySpki, nonce });
+    const msg = {
+      type: "sync-register", deviceId: idA.deviceId, publicKey: idA.publicKeySpki,
+      name: "A", platform: P, trusted: [], nonce, sig,
+    };
+    await Promise.all([hub.handle(conn, msg), hub.handle(conn, msg)]);
+    expect(conn.ofType("sync-registered")).toHaveLength(1);
+    expect(conn.ofType("sync-error").map((m) => m.code)).toEqual(["bad-message"]);
+    expect(hub.stats().devices).toBe(1);
+  });
+
+  it("a socket that closes while its register is verifying never becomes a device", async () => {
+    const b = await connect(idB, [idA.deviceId]);
+    const before = b.sent.length;
+    const conn = new FakeConn();
+    hub.attach(conn);
+    await hub.handle(conn, { type: "sync-hello" });
+    const nonce = conn.last("sync-challenge")!.nonce as string;
+    const sig = await signJson(idA, { t: "sync-register", deviceId: idA.deviceId, publicKey: idA.publicKeySpki, nonce });
+    const pending = hub.handle(conn, {
+      type: "sync-register", deviceId: idA.deviceId, publicKey: idA.publicKeySpki,
+      name: "A", platform: P, trusted: [idB.deviceId], nonce, sig,
+    });
+    hub.detach(conn);
+    await pending;
+    expect(conn.ofType("sync-registered")).toHaveLength(0);
+    expect(hub.stats().devices).toBe(1);
+    expect(b.sent).toHaveLength(before); // no presence, no peer-up
+  });
+
+  it("two sockets registering the same id at once: the later one wins, the earlier is closed", async () => {
+    const b = await connect(idB, [idA.deviceId]);
+    const [first, second] = [new FakeConn(), new FakeConn()];
+    const msgs = [];
+    for (const conn of [first, second]) {
+      hub.attach(conn);
+      await hub.handle(conn, { type: "sync-hello" });
+      const nonce = conn.last("sync-challenge")!.nonce as string;
+      const sig = await signJson(idA, { t: "sync-register", deviceId: idA.deviceId, publicKey: idA.publicKeySpki, nonce });
+      msgs.push({
+        type: "sync-register", deviceId: idA.deviceId, publicKey: idA.publicKeySpki,
+        name: "A", platform: P, trusted: [idB.deviceId], nonce, sig,
+      });
+    }
+    await Promise.all([hub.handle(first, msgs[0]), hub.handle(second, msgs[1])]);
+    expect(first.closed).toEqual([[4001, "replaced"]]);
+    expect(second.closed).toEqual([]);
+    expect(hub.stats().devices).toBe(2);
+    await hub.handle(b, { type: "sync-signal", to: idA.deviceId, payload: "x" });
+    expect(second.last("sync-signal")).toEqual({ type: "sync-signal", from: idB.deviceId, payload: "x" });
+    expect(first.ofType("sync-signal")).toHaveLength(0);
+    // the replaced socket can't act as the device any more
+    await hub.handle(first, { type: "sync-signal", to: idB.deviceId, payload: "y" });
+    expect(first.last("sync-error")).toEqual({ type: "sync-error", code: "not-registered" });
+  });
+
+  it("replacing a connection closes the invites it was part of", async () => {
+    const old = await connect(idA, []);
+    const b = await connect(idB, []);
+    const inv = randomB64url(16);
+    await hub.handle(old, { type: "sync-invite-create", inviteId: inv });
+    await hub.handle(b, { type: "sync-invite-join", inviteId: inv });
+    await connect(idA, []);
+    expect(hub.stats().invites).toBe(0);
+    expect(b.last("sync-invite-closed")).toEqual({ type: "sync-invite-closed", inviteId: inv });
   });
 });
 

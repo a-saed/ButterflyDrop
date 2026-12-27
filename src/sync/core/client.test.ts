@@ -270,6 +270,32 @@ describe("SyncClient", () => {
     expect(rtc.net!.pcs.length).toBe(pcs);
   });
 
+  it("peer-up counts as presence, so a later offline presence stops the offerer's retries", async () => {
+    const [off, ans] = await orderedPair(() => side());
+    await pair(off, ans);
+    await settle(() => linked(off, ans));
+    const ansId = snap(ans).self!.deviceId;
+    ans.client.stop();
+    // Let the hub's 12 s grace pass (it pushes offline presence) and any attempt time out.
+    await advance(45_000, 1000);
+    expect(view(off, ans)).toMatchObject({ online: false, link: "idle" });
+    const pcs = rtc.net!.pcs.length;
+
+    // A hub that announces the device but never lists it.
+    inject(off, { type: "sync-peer-up", deviceId: ansId });
+    await settle();
+    expect(view(off, ans)).toMatchObject({ online: true, link: "connecting" });
+    expect(rtc.net!.pcs.length).toBe(pcs + 1);
+
+    inject(off, { type: "sync-presence", online: [] });
+    await settle();
+    expect(view(off, ans)?.online).toBe(false);
+    // The attempt times out (30 s) and, now offline, nothing retries.
+    await advance(60_000, 1000);
+    expect(view(off, ans)?.link).toBe("idle");
+    expect(rtc.net!.pcs.length).toBe(pcs + 1);
+  });
+
   it("aborts a running speed test when the link drops", async () => {
     const a = side();
     const b = side();

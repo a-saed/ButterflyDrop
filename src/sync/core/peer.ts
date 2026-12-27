@@ -31,6 +31,8 @@ export const PONG_TIMEOUT_MS = 15_000;
 export const STATS_INTERVAL_MS = 10_000;
 /** An attempt that hasn't opened its DataChannel by then is abandoned (and retried by the offerer). */
 export const CONNECT_TIMEOUT_MS = 30_000;
+/** A `remoteUp` this soon after the attempt the previous one started is ignored (peer-up flood). */
+export const REMOTE_UP_COALESCE_MS = 1_000;
 /**
  * All control frames (PING/PONG/BYE and callers' frames) share stream 0. That is safe because a
  * control message's pieces are sent back-to-back synchronously on an ordered channel, so two
@@ -95,6 +97,8 @@ export class SyncPeer {
   private attempt = 0;
   /** When the last attempt/link failed (for presence-flap backoff). */
   private lastFailureAt: number | null = null;
+  /** When `remoteUp` last started an attempt (for coalescing a peer-up flood). */
+  private lastRemoteUpAt: number | null = null;
 
   private retryTimer: Timer | null = null;
   private connectTimer: Timer | null = null;
@@ -152,16 +156,25 @@ export class SyncPeer {
 
   /**
    * The server says this device just (re-)registered. An offer we sent while it had no socket was
-   * dropped, so (offerer only) abandon any attempt that isn't connected and start over now, with
-   * the backoff reset. A connected link is left alone; the answerer waits for the new offer.
+   * dropped, so (offerer only) abandon an attempt that has no answer yet and start over now, with
+   * the backoff reset. Left alone: a connected link, an attempt that already has the answer (its
+   * offer got through; it finishes or times out on its own), and any peer-up within
+   * REMOTE_UP_COALESCE_MS of the attempt the previous one started. The answerer waits for the offer.
    */
   remoteUp(): void {
     if (this.closed || !this.offerer || this._state === "connected") return;
     this.online = true; // it registered, so it is reachable through the server
+    const c = this.conn;
+    if (c?.remoteRequested) return;
+    const now = Date.now();
+    const recent = this.lastRemoteUpAt !== null && now - this.lastRemoteUpAt < REMOTE_UP_COALESCE_MS;
+    if (recent && (c || this.retryTimer)) return; // that attempt (or its retry) is still on its way
+    this.lastRemoteUpAt = now;
+    // The pending backoff timer must go: connect() forgets it without cancelling it, and it would
+    // later start a stray attempt (even after the device has gone offline).
     this.clearRetry();
     this.attempt = 0;
     this.lastFailureAt = null;
-    const c = this.conn;
     if (c) this.teardown(c, false);
     this.connect();
   }
