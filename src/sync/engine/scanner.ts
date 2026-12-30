@@ -94,28 +94,23 @@ async function hashStored(store: LocalStore, path: string) {
   }
 }
 
-/** Files are missing, and nothing is left but what the applier wrote into the store after them. */
+/**
+ * Files are missing, and none is left but what the applier wrote into the store after them. Dirs are no
+ * evidence either way: writing into an empty store brings back the parents.
+ */
 function looksEmptied(listed: Map<string, Listed>, rows: Map<string, LocalRow>, scannedSeq: number): boolean {
-  const missing = [...rows.values()].filter((r) => isLiveFile(r) && !listed.has(r.entry.path));
-  if (listed.size === 0) return missing.length >= EMPTIED_MIN_FILES;
-
-  const written = (path: string) => {
-    const row = rows.get(path);
-    return row !== undefined && !row.entry.deleted && row.contentSeq > scannedSeq;
-  };
-  // Writing a file or a dir recreates its parent dirs without journaling them again.
-  const parents = new Set<string>();
-  for (const { path } of listed.values()) {
-    if (!written(path)) continue;
-    for (let at = path.indexOf("/"); at >= 0; at = path.indexOf("/", at + 1)) parents.add(path.slice(0, at));
-  }
   let oldest = Infinity;
   for (const { path, kind } of listed.values()) {
-    if (written(path)) oldest = Math.min(oldest, rows.get(path)!.contentSeq);
-    else if (kind !== "dir" || !parents.has(path)) return false;
+    if (kind !== "file") continue;
+    const row = rows.get(path);
+    if (!row || !isLiveFile(row) || row.contentSeq <= scannedSeq) return false;
+    oldest = Math.min(oldest, row.contentSeq);
   }
-  // Only what was stored before everything still here can have been lost with the store's old content.
-  return missing.filter((r) => r.contentSeq < oldest).length >= EMPTIED_MIN_FILES;
+  // Only what was stored before every file still here can have been lost with the store's old content.
+  const lost = [...rows.values()].filter(
+    (r) => isLiveFile(r) && listed.get(r.entry.path)?.kind !== "file" && r.contentSeq < oldest,
+  );
+  return lost.length >= EMPTIED_MIN_FILES;
 }
 
 /** The caller holds the folder's lane. */

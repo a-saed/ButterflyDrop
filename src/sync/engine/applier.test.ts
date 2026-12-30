@@ -168,6 +168,20 @@ async function serve(from: Device, ref: ChunkRef): Promise<Uint8Array | null> {
   return null;
 }
 
+async function fetchMissing(to: Device, peers: Device[], { missing }: ApplyResult): Promise<number> {
+  let fetched = 0;
+  for (const { row, chunks } of missing) {
+    const peer = peers.find((p) => p.id === row.peerId);
+    for (const ref of chunks) {
+      const data = peer && (await serve(peer, ref));
+      if (!data || (await to.cache.has(ref.hash))) continue;
+      await to.cache.put(ref.hash, data);
+      fetched++;
+    }
+  }
+  return fetched;
+}
+
 /** Applies, fetching missing chunks from the peers that offered them, until nothing more can be done. */
 async function settle(to: Device, peers: Device[]) {
   let fetched = 0;
@@ -175,19 +189,10 @@ async function settle(to: Device, peers: Device[]) {
   for (let round = 0; round < 20; round++) {
     const result = await to.apply();
     conflicts.push(...result.conflicts);
-    let progress = result.rescan;
     if (result.rescan) await to.scan();
-    for (const { row, chunks } of result.missing) {
-      const peer = peers.find((p) => p.id === row.peerId);
-      for (const ref of chunks) {
-        const data = peer && (await serve(peer, ref));
-        if (!data || (await to.cache.has(ref.hash))) continue;
-        await to.cache.put(ref.hash, data);
-        fetched++;
-        progress = true;
-      }
-    }
-    if (!progress) return { ...result, fetched, conflicts };
+    const got = await fetchMissing(to, peers, result);
+    fetched += got;
+    if (!result.rescan && got === 0) return { ...result, fetched, conflicts };
   }
   throw new Error("applying never settles");
 }
@@ -829,6 +834,18 @@ describe("applyPending: a store that lost its files", () => {
     expect(await d.scanOnce()).toMatchObject({ changed: 0, emptied: true });
   });
 
+  it("a wipe is still noticed when a file that arrived after it is deleted again", async () => {
+    const d = await withFiles("p/x", "y", "z");
+    for (const p of ["p", "y", "z"]) d.store.userDelete(p);
+    await d.offer("peer", await file("p/n", "new", { peer: 2 }));
+    await cached(d, "new");
+    expect((await d.apply()).applied).toBe(1);
+    await d.offer("peer", tombstone("p/n", { peer: 3 }));
+    expect((await d.apply()).applied).toBe(1);
+    expect([...d.store.files().keys()]).toEqual(["p"]);
+    expect(await d.scanOnce()).toMatchObject({ changed: 0, emptied: true });
+  });
+
   it("a losing version waits for a scan when our file was edited", async () => {
     const d = await withFiles("b");
     d.write("b", "edited");
@@ -849,14 +866,13 @@ describe("applyPending: a store that lost its files", () => {
     }
   });
 
-  it("nor does a dir that was only kept or got new metadata", async () => {
+  it("a dir that was only kept or got new metadata keeps its contentSeq", async () => {
     for (const e of [dir("d", { peer: 1 }, 9e12), tombstone("d", { me: 9e12 }, "dir")]) {
-      const d = await withFiles("d/a", "x", "y", "z");
+      const d = await withFiles("d/a");
+      const { contentSeq } = (await d.db.getRow(F, "d"))!;
       await d.offer("peer", e);
       expect((await d.apply()).applied).toBe(1);
-      expect((await d.entry("d"))!.deleted).toBe(false);
-      for (const p of ["d/a", "x", "y", "z"]) d.store.userDelete(p);
-      expect(await d.scanOnce()).toMatchObject({ changed: 4, emptied: false });
+      expect(await d.db.getRow(F, "d")).toMatchObject({ localSeq: 3, contentSeq, entry: { deleted: false } });
     }
   });
 });
@@ -1124,8 +1140,30 @@ describe("applyPending: random histories", () => {
       const { nodes } = d.store as unknown as { nodes: Map<string, unknown> };
       const before = new Map(nodes);
       nodes.clear();
-      for (const from of devices) if (from !== d && random(2) === 0) await ship(from, d);
-      for (let n = random(3); n > 0; n--) await d.apply();
+      for (let n = random(4); n > 0; n--) {
+        if (random(2) === 0) {
+          const from = pick(devices.filter((x) => x !== d));
+          const path = `${pick(["", "d/"])}new${serial}`;
+          from.store.userWrite(path, `content ${serial++}`);
+          alive.add(from.store.files().get(path)!);
+          await from.scan();
+        }
+        for (const from of devices) if (from !== d && random(2) === 0) await ship(from, d);
+        await fetchMissing(d, devices, await d.apply());
+        await d.apply();
+        // What has arrived since the wipe may go again, deleted by its sender or here.
+        const arrived = [...d.store.files()].filter(([, hash]) => hash !== "dir").map(([path]) => path);
+        if (arrived.length === 0 || random(2) === 0) continue;
+        const path = pick(arrived);
+        const by = pick(devices.filter((x) => x.store.files().get(path) === d.store.files().get(path)));
+        replaced(by, path);
+        by.store.userDelete(path);
+        if (by === d) continue;
+        await by.scan();
+        await ship(by, d);
+        await d.apply();
+        if (!d.store.files().has(path)) remoteDeletes++;
+      }
       const head = await d.head();
       expect((await d.scanOnce()).emptied).toBe(true);
       expect(await d.head()).toBe(head);
@@ -1133,6 +1171,7 @@ describe("applyPending: random histories", () => {
       return true;
     };
     let wipes = 0;
+    let remoteDeletes = 0;
     for (let i = 0; i < steps; i++) {
       const d = pick(devices);
       d.clock.now += random(40);
@@ -1178,18 +1217,23 @@ describe("applyPending: random histories", () => {
     const left = new Set(devices[0].store.files().values());
     expect([...alive].filter((hash) => !left.has(hash))).toEqual([]);
     for (const d of devices) d.db.close();
-    return wipes;
+    return { wipes, remoteDeletes };
   }
 
   const from = Number(process.env.SEED ?? 1);
   const count = Number(process.env.SEEDS ?? 40);
   it("converge and lose nothing", { timeout: 600_000 }, async () => {
-    let wipes = 0;
+    const seen = { wipes: 0, remoteDeletes: 0 };
     for (let seed = from; seed < from + count; seed++) {
-      wipes += await history(seed, 30).catch((error: unknown) => {
+      const { wipes, remoteDeletes } = await history(seed, 30).catch((error: unknown) => {
         throw new Error(`seed ${seed}: ${String(error)}`, { cause: error });
       });
+      seen.wipes += wipes;
+      seen.remoteDeletes += remoteDeletes;
     }
-    if (count >= 40) expect(wipes).toBeGreaterThan(10);
+    if (count >= 40) {
+      expect(seen.wipes).toBeGreaterThan(10);
+      expect(seen.remoteDeletes).toBeGreaterThan(0);
+    }
   });
 });

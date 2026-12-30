@@ -285,12 +285,12 @@ describe("scanFolder", () => {
     expect(await r.scan()).toEqual({ changed: 4, emptied: false, skipped: [] });
   });
 
-  it("deleting every file but keeping their dir is not emptied", async () => {
+  it("losing every file counts as emptied although their dir is still there", async () => {
     const r = await rig();
     r.write("d/a", "d/b", "d/c");
     await r.scan();
     for (const p of ["d/a", "d/b", "d/c"]) r.store.userDelete(p);
-    expect(await r.scan()).toEqual({ changed: 3, emptied: false, skipped: [] });
+    expect(await r.scan()).toEqual({ changed: 0, emptied: true, skipped: [] });
   });
 
   it("deleting the only file of a one-file folder is a normal delete", async () => {
