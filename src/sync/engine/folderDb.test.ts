@@ -436,7 +436,7 @@ describe("tombstone pruning", () => {
   const after = (days: number) => deletedAt + days * DAY;
 
   async function withTombstone(members: Member[]) {
-    const db = await setup({ members });
+    const db = await setup({ members: [member("me"), ...members] });
     await db.commit(F, [change(entry("live")), change(tombstone("gone", deletedAt))]);
     return db;
   }
@@ -445,17 +445,17 @@ describe("tombstone pruning", () => {
     const db = await withTombstone([member("p"), member("q")]);
 
     await db.setAck(F, "p", "e1", 2);
-    expect(await db.pruneTombstones(F, after(91))).toBe(0);
+    expect(await db.pruneTombstones(F, "me", after(91))).toBe(0);
     await db.setAck(F, "q", "e1", 1);
-    expect(await db.pruneTombstones(F, after(91))).toBe(0);
+    expect(await db.pruneTombstones(F, "me", after(91))).toBe(0);
     await db.setAck(F, "q", "e0", 2);
-    expect(await db.pruneTombstones(F, after(91))).toBe(0);
+    expect(await db.pruneTombstones(F, "me", after(91))).toBe(0);
     await db.setAck(F, "q", "e1", 2);
-    expect(await db.pruneTombstones(F, after(89))).toBe(0);
-    expect(await db.pruneTombstones(F, after(90))).toBe(0);
+    expect(await db.pruneTombstones(F, "me", after(89))).toBe(0);
+    expect(await db.pruneTombstones(F, "me", after(90))).toBe(0);
     expect(await paths(db)).toEqual(["live", "gone"]);
 
-    expect(await db.pruneTombstones(F, after(91))).toBe(1);
+    expect(await db.pruneTombstones(F, "me", after(91))).toBe(1);
 
     expect(await paths(db)).toEqual(["live"]);
     expect((await db.getFolder(F))!.headSeq).toBe(2);
@@ -463,16 +463,24 @@ describe("tombstone pruning", () => {
 
   it("an invited member who never accepted blocks pruning; a removed one doesn't", async () => {
     const db = await withTombstone([member("p", { acceptedAt: undefined })]);
-    expect(await db.pruneTombstones(F, after(91))).toBe(0);
+    expect(await db.pruneTombstones(F, "me", after(91))).toBe(0);
 
-    await db.updateFolder(F, (f) => ({ ...f!, members: [member("p", { removedAt: 5 })] }));
+    await db.updateFolder(F, (f) => ({ ...f!, members: [member("me"), member("p", { removedAt: 5 })] }));
 
-    expect(await db.pruneTombstones(F, after(91))).toBe(1);
+    expect(await db.pruneTombstones(F, "me", after(91))).toBe(1);
+  });
+
+  it("a folder with only us as a member prunes at 91 days", async () => {
+    const db = await withTombstone([]);
+
+    expect(await db.pruneTombstones(F, "me", after(91))).toBe(1);
+
+    expect(await paths(db)).toEqual(["live"]);
   });
 
   it("prunes nothing for an unknown folder", async () => {
     const db = await open();
 
-    expect(await db.pruneTombstones(F, after(91))).toBe(0);
+    expect(await db.pruneTombstones(F, "me", after(91))).toBe(0);
   });
 });

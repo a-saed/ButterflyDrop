@@ -39,7 +39,7 @@ export interface FolderDb {
   resetCursor(id: string, peerId: DeviceId, epoch: string): Promise<void>;
   setAck(id: string, peerId: DeviceId, epoch: string, seq: number): Promise<void>;
   findChunk(id: string, hash: Hash): Promise<{ path: string; offset: number; size: number }[]>;
-  pruneTombstones(id: string, now: number): Promise<number>;
+  pruneTombstones(id: string, me: DeviceId, now: number): Promise<number>;
   close(): void;
 }
 
@@ -109,17 +109,10 @@ function createStores(db: IDBDatabase): void {
 function openDatabase(name: string): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const open = indexedDB.open(name, 1);
-    let blocked = false;
     open.onupgradeneeded = () => createStores(open.result);
     open.onerror = () => reject(open.error);
-    open.onblocked = () => {
-      blocked = true;
-      reject(new Error(`database ${name} is held open by an older version`));
-    };
     open.onsuccess = () => {
       const db = open.result;
-      // The request can still succeed after we gave up on it.
-      if (blocked) return db.close();
       db.onversionchange = () => db.close();
       resolve(db);
     };
@@ -303,15 +296,14 @@ export async function openFolderDb(name = "butterfly-sync-folders"): Promise<Fol
       });
     },
 
-    pruneTombstones: (id, now) =>
+    pruneTombstones: (id, me, now) =>
       transact("readwrite", ["folders", "entries", "cursors"], async (tx) => {
         const folder = (await req(tx.objectStore("folders").get(id))) as FolderRecord | undefined;
         if (!folder) return 0;
-        // The acknowledgement every listed member has reached. FolderDb can't tell which member is this
-        // device, so the caller has to setAck for itself too or nothing is ever pruned.
+        // The position every other active or invited member has acknowledged.
         let acked = Infinity;
         for (const member of folder.members) {
-          if (member.removedAt !== undefined) continue;
+          if (member.deviceId === me || member.removedAt !== undefined) continue;
           const cursor = await readCursor(tx, id, member.deviceId);
           acked = Math.min(acked, cursor.ackEpoch === folder.epoch ? cursor.ackedUpTo : 0);
         }
