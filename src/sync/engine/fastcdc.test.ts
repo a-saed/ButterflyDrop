@@ -71,11 +71,27 @@ describe("Chunker", () => {
 
   it("all-zero input cuts at 1 MiB or earlier, consistently", () => {
     const sizes = chunk(new Uint8Array(5 * MiB + 1)).map((c) => c.length);
-    const full = sizes.slice(0, -1);
-    expect(full.length).toBeGreaterThanOrEqual(5);
-    expect(new Set(full).size).toBe(1);
-    expect(full[0]).toBeLessThanOrEqual(MiB);
+    expect(sizes).toEqual([MiB, MiB, MiB, MiB, MiB, 1]);
     expect(chunk(new Uint8Array(5 * MiB + 1), () => 4099).map((c) => c.length)).toEqual(sizes);
+  });
+
+  // Zeros never match either mask, so only the planted 3 bytes can cut. They were brute-forced
+  // against the wire-format GEAR table.
+  const planted = (length: number, at: number, bytes: number[]) => {
+    const data = new Uint8Array(length);
+    data.set(bytes, at);
+    return chunk(data).map((c) => c.length);
+  };
+
+  it("starts hashing at exactly 64 KiB", () => {
+    expect(planted(64 * KiB + 1000, 64 * KiB, [3, 46, 17])).toEqual([64 * KiB + 3, 997]);
+  });
+
+  it("switches to the 16-bit mask at exactly 256 KiB", () => {
+    // These bytes match the 16-bit mask but not the 20-bit one.
+    const bytes = [0, 241, 136];
+    expect(planted(256 * KiB + 1000, 256 * KiB - 2, bytes)).toEqual([256 * KiB + 1, 999]);
+    expect(planted(256 * KiB + 1000, 256 * KiB - 3, bytes)).toEqual([256 * KiB + 1000]);
   });
 
   it("returns chunks that do not alias the pushed buffer", () => {
