@@ -90,7 +90,7 @@ export function ThisDeviceChip({
             type="submit"
             aria-label="Save name"
             onMouseDown={(e) => e.preventDefault()}
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-accent hover:text-foreground"
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-accent hover:text-foreground relative after:absolute after:-inset-2.5 after:content-[''] pointer-fine:after:hidden"
           >
             <Check className="h-3.5 w-3.5" />
           </button>
@@ -100,7 +100,7 @@ export function ThisDeviceChip({
           type="button"
           onClick={begin}
           aria-label={`This device is called ${self.name}. Rename`}
-          className="group flex min-w-0 items-center gap-1 rounded-full px-1 py-0.5 font-medium text-foreground transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none"
+          className="group relative flex min-w-0 items-center gap-1 rounded-full px-1 py-0.5 after:absolute after:inset-x-0 after:-inset-y-2.5 after:content-[''] pointer-fine:after:hidden font-medium text-foreground transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none"
         >
           <span className="truncate">{self.name}</span>
           <Pencil className="h-3 w-3 shrink-0 text-muted-foreground transition-colors group-hover:text-foreground" aria-hidden />
@@ -112,7 +112,7 @@ export function ThisDeviceChip({
             type="button"
             aria-label="Show this device's security code"
             title={securityCode(self.fingerprint)}
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none"
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none relative after:absolute after:-inset-2.5 after:content-[''] pointer-fine:after:hidden"
           >
             <ShieldCheck className="h-3.5 w-3.5" />
           </button>

@@ -5,6 +5,7 @@ import './styles/animations.css'
 import './styles/butterfly-animations.css'
 import './styles/canvas.css'
 import App from './App.tsx'
+import { whenReloadSafe } from './sync/ui/reloadGuard'
 
 // Set dark mode as default
 if (!document.documentElement.classList.contains('dark') && !localStorage.getItem('theme')) {
@@ -39,7 +40,8 @@ if ('serviceWorker' in navigator) {
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (!hadController || reloading) return
     reloading = true
-    window.location.reload()
+    // Not in the middle of pairing a device — that would lose the code or the handshake.
+    whenReloadSafe(() => window.location.reload())
   })
 
   navigator.serviceWorker.ready

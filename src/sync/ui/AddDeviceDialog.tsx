@@ -9,7 +9,7 @@ import { cn } from "@/lib/utils";
 import type { SyncClient } from "../core/client";
 import type { PairingState, PeerIntro } from "../core/pairing";
 import { parsePairLink } from "../core/pairLink";
-import { formatCountdown, pairingError, platformDetail } from "./copy";
+import { formatCountdown, pairingError, platformDetail, selfOfflineError } from "./copy";
 import { useNow } from "./hooks";
 import { PlatformIcon, SyncMark } from "./parts";
 
@@ -84,6 +84,12 @@ function AddDeviceBody({
 }) {
   const [tab, setTab] = useState<AddTab>(request.tab);
   const phase = pairing.phase;
+  // The last phase before an error: a "network" failure while we were still making or showing
+  // our code means *this* device lost the server, not the other device.
+  const [lastPhase, setLastPhase] = useState(phase);
+  if (phase !== "error" && phase !== lastPhase) setLastPhase(phase);
+  const selfOffline =
+    pairing.phase === "error" && pairing.code === "network" && (lastPhase === "creating" || lastPhase === "showing");
 
   // Show code: make a code whenever we're on that tab with nothing in progress.
   useEffect(() => {
@@ -139,7 +145,7 @@ function AddDeviceBody({
         </Button>
       </div>
 
-      <Announcer pairing={pairing} />
+      <Announcer pairing={pairing} selfOffline={selfOffline} />
 
       {view === "tabs" && (
         <div className="flex flex-1 flex-col px-5 pb-6">
@@ -158,7 +164,12 @@ function AddDeviceBody({
       )}
       {pairing.phase === "done" && <Done peer={pairing.peer} />}
       {pairing.phase === "error" && (
-        <ErrorView code={pairing.code} peerName={pairing.peerName} onRetry={retry} onClose={onClose} />
+        <ErrorView
+          text={selfOffline ? selfOfflineError : pairingError(pairing.code, pairing.peerName)}
+          alarming={pairing.code === "mismatch"}
+          onRetry={retry}
+          onClose={onClose}
+        />
       )}
     </div>
   );
@@ -167,7 +178,7 @@ function AddDeviceBody({
 // ── pieces ─────────────────────────────────────────────────────────────────
 
 /** Says each phase change once to screen readers. */
-function Announcer({ pairing }: { pairing: PairingState }) {
+function Announcer({ pairing, selfOffline }: { pairing: PairingState; selfOffline: boolean }) {
   let text = "";
   switch (pairing.phase) {
     case "showing":
@@ -184,7 +195,7 @@ function Announcer({ pairing }: { pairing: PairingState }) {
       text = `Paired with ${pairing.peer.name}.`;
       break;
     case "error":
-      text = pairingError(pairing.code, pairing.peerName).title;
+      text = (selfOffline ? selfOfflineError : pairingError(pairing.code, pairing.peerName)).title;
       break;
   }
   return (
@@ -478,7 +489,15 @@ function Confirm({
     <Stage
       actions={
         <>
-          <Button className="h-11 text-sm font-semibold" autoFocus disabled={selfConfirmed} onClick={() => client.confirmPairing()}>
+          {/* aria-disabled, not disabled: the button keeps focus while we wait for the other side. */}
+          <Button
+            className={cn("h-11 text-sm font-semibold", selfConfirmed && "cursor-default opacity-60 hover:bg-primary")}
+            autoFocus
+            aria-disabled={selfConfirmed}
+            onClick={() => {
+              if (!selfConfirmed) client.confirmPairing();
+            }}
+          >
             {selfConfirmed ? (
               <>
                 <span className="h-2 w-2 rounded-full bg-current motion-safe:animate-pulse" aria-hidden />
@@ -546,18 +565,17 @@ function Done({ peer }: { peer: PeerIntro }) {
 }
 
 function ErrorView({
-  code,
-  peerName,
+  text,
+  alarming,
   onRetry,
   onClose,
 }: {
-  code: Extract<PairingState, { phase: "error" }>["code"];
-  peerName?: string;
+  text: { title: string; body: string };
+  alarming: boolean;
   onRetry: () => void;
   onClose: () => void;
 }) {
-  const { title, body } = pairingError(code, peerName);
-  const alarming = code === "mismatch";
+  const { title, body } = text;
   const Icon = alarming ? ShieldAlert : AlertTriangle;
   return (
     <Stage

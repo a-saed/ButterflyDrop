@@ -7,10 +7,11 @@ import { AddDeviceDialog, type AddDeviceRequest, type AddTab } from "./AddDevice
 import { announceStatus, statusKey } from "./copy";
 import { AddDeviceCard, DeviceCard } from "./DeviceCard";
 import { DeviceSheet } from "./DeviceSheet";
-import { useDelayedFlag, useNow, useReducedMotion, useSync } from "./hooks";
+import { useDelayedFlag, useNow, useReducedMotion } from "./hooks";
+import { useSync } from "./useSync";
 import { SyncMark } from "./parts";
 import { useSpeedTests } from "./speedTests";
-import { HomeSkeleton, StatusScreen } from "./StatusScreens";
+import { HomeSkeleton, StatusScreen, SyncShell as Shell } from "./StatusScreens";
 import { ThisDeviceChip } from "./ThisDeviceChip";
 import "./sync.css";
 
@@ -32,16 +33,9 @@ export function SyncHome({ pairLink, onPairLinkTaken }: { pairLink?: string | nu
   }
   return (
     <Shell>
-      <StatusScreen status={snapshot.status} />
+      {/* A pending pair link waits here; once this tab takes over, ReadyHome joins it. */}
+      <StatusScreen status={snapshot.status} pairingPending={!!pairLink} />
     </Shell>
-  );
-}
-
-function Shell({ children }: { children: React.ReactNode }) {
-  return (
-    <div className="mx-auto w-full max-w-3xl px-4 pt-6 pb-[max(2rem,env(safe-area-inset-bottom))] sm:px-6 sm:pt-8">
-      {children}
-    </div>
   );
 }
 
@@ -75,7 +69,7 @@ function ReadyHome({
     if (pairLink) onPairLinkTaken?.();
   }, [pairLink, onPairLinkTaken]);
   const [sheetId, setSheetId] = useState<string | null>(null);
-  const [leaving, setLeaving] = useState<string | null>(null);
+  const [leaving, setLeaving] = useState<ReadonlySet<string>>(() => new Set());
   const [highlight, setHighlight] = useState<string | null>(null);
 
   const openAdd = useCallback(
@@ -109,7 +103,7 @@ function ReadyHome({
 
   const remove = (d: DeviceView) => {
     setSheetId(null);
-    setLeaving(d.deviceId);
+    setLeaving((s) => new Set(s).add(d.deviceId));
     window.setTimeout(
       () => {
         client.removeDevice(d.deviceId).then(
@@ -118,7 +112,13 @@ function ReadyHome({
             console.error("[sync] remove failed", err);
             toast.error(`Couldn't remove ${d.name}`, { description: "Try again in a moment." });
           },
-        ).finally(() => setLeaving((id) => (id === d.deviceId ? null : id)));
+        ).finally(() =>
+          setLeaving((s) => {
+            const next = new Set(s);
+            next.delete(d.deviceId);
+            return next;
+          }),
+        );
       },
       reduced ? 0 : CARD_OUT_MS,
     );
@@ -161,7 +161,8 @@ function ReadyHome({
         onOpenChange={(o) => !o && setSheetId(null)}
         now={now}
         speed={sheetDevice ? speed.get(sheetDevice.deviceId) : { kind: "idle" }}
-        onTestSpeed={() => sheetDevice && speed.run(sheetDevice.deviceId)}
+        onTestSpeed={(bytes) => sheetDevice && speed.run(sheetDevice.deviceId, bytes)}
+        onCancelSpeed={() => sheetDevice && speed.cancel(sheetDevice.deviceId)}
         onRemove={() => sheetDevice && remove(sheetDevice)}
       />
     </Shell>
@@ -189,7 +190,12 @@ function LiveStatus({ devices }: { devices: DeviceView[] }) {
 
 function EmptyHome({ chip, onShow, onScan }: { chip: React.ReactNode; onShow: () => void; onScan: () => void }) {
   return (
-    <section className="sync-rise-in flex min-h-[calc(100dvh-12rem)] flex-col items-center justify-center text-center">
+    <section className="sync-rise-in relative isolate flex min-h-[calc(100dvh-12rem)] flex-col items-center justify-center text-center">
+      {/* Soft scrim so the ambient rings never cut through the text. */}
+      <div
+        aria-hidden
+        className="pointer-events-none absolute top-1/2 left-1/2 -z-10 h-[640px] w-[min(720px,170vw)] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[radial-gradient(closest-side,var(--background)_62%,transparent)]"
+      />
       <div className="relative">
         <div className="absolute inset-0 -z-10 scale-150 rounded-full bg-blue-500/15 blur-2xl" aria-hidden />
         <SyncMark size={84} className="sync-float" />
@@ -225,7 +231,7 @@ function DevicesHome({
   snapshot: SyncSnapshot;
   client: SyncClient;
   now: number;
-  leaving: string | null;
+  leaving: ReadonlySet<string>;
   highlight: string | null;
   onOpenDevice: (id: string) => void;
   onAdd: () => void;
@@ -254,7 +260,7 @@ function DevicesHome({
               key={d.deviceId}
               device={d}
               now={now}
-              leaving={leaving === d.deviceId}
+              leaving={leaving.has(d.deviceId)}
               highlight={highlight === d.deviceId}
               onOpen={() => onOpenDevice(d.deviceId)}
             />

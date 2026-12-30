@@ -2,7 +2,7 @@
  * Every user-facing string the Sync UI derives from engine state, in one place (§8.6):
  * sentences a person would say, never protocol words.
  */
-import type { DeviceView } from "../core/client";
+import type { DeviceView, SpeedResult } from "../core/client";
 import type { Browser, Platform } from "../core/identity";
 import type { PairingErrorCode } from "../core/pairing";
 
@@ -148,4 +148,27 @@ export function platformGlyph(p: Platform): PlatformGlyph {
 export function platformDetail(name: string, p: Platform): string | null {
   const browser = browserName(p);
   return name.toLowerCase().includes(browser.toLowerCase()) ? null : browser;
+}
+
+/**
+ * For a `network` failure while this device was still making or showing its code: the lost
+ * connection is ours, not the other device's.
+ */
+export const selfOfflineError = {
+  title: "Lost the connection",
+  body: "Check you're online, then make a new code.",
+} as const;
+
+/**
+ * Sizes and speeds use one unit throughout: 1 MB = 1024 × 1024 bytes, as file sizes are shown.
+ * Relayed links get a smaller test — relay bandwidth is paid for and may be someone's mobile data.
+ */
+const MB = 1024 * 1024;
+export function speedTestPlan(path: DeviceView["path"]): { bytes: number; mb: number; relay: boolean } {
+  const mb = path === "relay" ? 16 : 64;
+  return { bytes: mb * MB, mb, relay: path === "relay" };
+}
+
+export function speedMBps(r: SpeedResult): number {
+  return r.ms > 0 ? r.bytes / MB / (r.ms / 1000) : 0;
 }

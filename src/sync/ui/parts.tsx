@@ -3,6 +3,7 @@ import { Laptop, Monitor, Smartphone, Tablet } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { Platform } from "../core/identity";
 import { platformGlyph, type PlatformGlyph, type StatusTone } from "./copy";
+import { useReducedMotion } from "./hooks";
 
 const GLYPHS: Record<PlatformGlyph, typeof Smartphone> = {
   phone: Smartphone,
@@ -84,10 +85,12 @@ export function StatusDot({ tone, className }: { tone: StatusTone; className?: s
  * so the line never changes height or pushes anything around.
  */
 export function CrossFade({ text, className }: { text: string; className?: string }) {
+  const reduced = useReducedMotion();
   const [current, setCurrent] = useState(text);
   const [previous, setPrevious] = useState<string | null>(null);
   if (text !== current) {
-    setPrevious(current);
+    // Under reduced motion there is no fade (and no animationend to clean up), so just swap.
+    setPrevious(reduced ? null : current);
     setCurrent(text);
   }
   return (

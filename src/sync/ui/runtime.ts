@@ -7,6 +7,7 @@ import { SIGNALING_URL } from "@/lib/signalingConfig";
 import { SyncClient } from "../core/client";
 import { openIdbSyncDb } from "../core/db";
 import { lazySyncDb } from "./lazyDb";
+import { notifyReloadGuard, setReloadBlocker } from "./reloadGuard";
 
 let client: SyncClient | null = null;
 
@@ -18,6 +19,12 @@ export function getSyncClient(): SyncClient {
     origin: window.location.origin,
   });
   client = c;
+  // Hold the service-worker auto-reload while a code is shown or a pairing is mid-way.
+  setReloadBlocker(() => {
+    const p = c.getSnapshot().pairing.phase;
+    return p !== "idle" && p !== "done" && p !== "error";
+  });
+  c.subscribe(notifyReloadGuard);
   window.addEventListener("pagehide", (e) => {
     // A bfcache'd page may come back; keep the engine for it. Otherwise the page is unloading.
     if (!e.persisted) c.stop();

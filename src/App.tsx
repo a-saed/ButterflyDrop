@@ -1,4 +1,12 @@
-import { useState, useCallback, useEffect, useRef, useMemo } from "react";
+import {
+  useState,
+  useCallback,
+  useEffect,
+  useRef,
+  useMemo,
+  lazy,
+  Suspense,
+} from "react";
 import { useServerWarmup } from "@/hooks/useServerWarmup";
 import { ServerWarmupOverlay } from "@/components/connection/ServerWarmupOverlay";
 import { SessionProvider } from "@/contexts/SessionContext";
@@ -58,10 +66,17 @@ import { Button } from "@/components/ui/button";
 import { useDropzone } from "react-dropzone";
 import { useSoundEffects } from "@/hooks/useSoundEffects";
 import { cn } from "@/lib/utils";
-import { SyncHome } from "@/sync/ui/SyncHome";
 import { takePairLink } from "@/sync/ui/pairHash";
+import { SyncFallback, SyncLoadBoundary } from "@/sync/ui/SyncFallback";
 
 type AppTab = "send" | "sync";
+
+// The sync engine and its UI load only when someone opens the Sync tab (or hovers it).
+const loadSyncHome = () => import("@/sync/ui/SyncHome");
+const SyncHome = lazy(() =>
+  loadSyncHome().then((m) => ({ default: m.SyncHome })),
+);
+const prefetchSyncHome = () => void loadSyncHome().catch(() => {});
 
 // A `#pair=…` link carries the pairing secret: take it out of the address bar and history
 // now, at module load — before anything renders, logs or persists the URL — and keep it in
@@ -840,6 +855,12 @@ function AppContent() {
     : "";
 
   // ── Render ────────────────────────────────────────────────────────────────
+  const onSendTab = activeTab === "send";
+  const dropOnlyClass = cn(
+    "flex transition-opacity duration-150 ease-out motion-reduce:transition-none",
+    !onSendTab && "opacity-0 pointer-events-none",
+  );
+
   return (
     <div className="h-[100dvh] overflow-hidden relative" {...getRootProps()}>
       <input {...getInputProps()} />
@@ -911,6 +932,8 @@ function AppContent() {
                 </button>
                 <button
                   onClick={() => setActiveTab("sync")}
+                  onPointerEnter={prefetchSyncHome}
+                  onFocus={prefetchSyncHome}
                   className={cn(
                     "relative z-10 flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors duration-150 min-w-[60px] justify-center",
                     activeTab === "sync"
@@ -926,8 +949,16 @@ function AppContent() {
 
             {/* Right actions */}
             <div className="flex items-center gap-0.5 shrink-0">
-              {shareableUrl && <ShareLink url={shareableUrl} compact />}
-              <QRScanner onScanSuccess={handleQRScanSuccess} />
+              {/* Drop-only controls stay mounted on the Sync tab but fade out and go inert, */}
+              {/* so the header (and the centred tab toggle) never shifts between tabs. */}
+              {shareableUrl && (
+                <div className={dropOnlyClass} inert={!onSendTab}>
+                  <ShareLink url={shareableUrl} compact />
+                </div>
+              )}
+              <div className={dropOnlyClass} inert={!onSendTab}>
+                <QRScanner onScanSuccess={handleQRScanSuccess} />
+              </div>
               {clipboardTargetPeers.length > 0 && (
                 <ChatToggleButton
                   onClick={openChat}
@@ -961,13 +992,15 @@ function AppContent() {
                   variant="icon"
                 />
               )}
-              <ConnectionStatus
-                peerCount={readyPeers.length}
-                sessionId={session.session?.id ?? null}
-                serverState={
-                  connectionState === "connected" ? "online" : "reconnecting"
-                }
-              />
+              <div className={dropOnlyClass} inert={!onSendTab}>
+                <ConnectionStatus
+                  peerCount={readyPeers.length}
+                  sessionId={session.session?.id ?? null}
+                  serverState={
+                    connectionState === "connected" ? "online" : "reconnecting"
+                  }
+                />
+              </div>
               <Button
                 variant="ghost"
                 size="icon"
@@ -1153,10 +1186,14 @@ function AppContent() {
         {/* ── Tab: SYNC ───────────────────────────────────────────────────── */}
         {activeTab === "sync" && (
           <main className="flex-1 overflow-y-auto min-h-0">
-            <SyncHome
-              pairLink={pendingPairLink}
-              onPairLinkTaken={clearPendingPairLink}
-            />
+            <SyncLoadBoundary>
+              <Suspense fallback={<SyncFallback />}>
+                <SyncHome
+                  pairLink={pendingPairLink}
+                  onPairLinkTaken={clearPendingPairLink}
+                />
+              </Suspense>
+            </SyncLoadBoundary>
           </main>
         )}
       </div>

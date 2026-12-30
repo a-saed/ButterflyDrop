@@ -5,6 +5,9 @@ import {
   announceStatus,
   browserName,
   platformDetail,
+  selfOfflineError,
+  speedMBps,
+  speedTestPlan,
   deviceStatus,
   formatCountdown,
   formatLatency,
@@ -239,5 +242,28 @@ describe("platform", () => {
     expect(platformGlyph({ os: "chromeos", browser: "chrome", form: "desktop" })).toBe("laptop");
     expect(platformGlyph({ os: "windows", browser: "edge", form: "desktop" })).toBe("monitor");
     expect(platformGlyph({ os: "linux", browser: "firefox", form: "desktop" })).toBe("monitor");
+  });
+});
+
+describe("speed test plan and units", () => {
+  it("sends 64 MB normally and 16 MB through a relay", () => {
+    expect(speedTestPlan("lan")).toEqual({ bytes: 64 * 1024 * 1024, mb: 64, relay: false });
+    expect(speedTestPlan("direct")).toEqual({ bytes: 64 * 1024 * 1024, mb: 64, relay: false });
+    expect(speedTestPlan(null)).toEqual({ bytes: 64 * 1024 * 1024, mb: 64, relay: false });
+    expect(speedTestPlan("relay")).toEqual({ bytes: 16 * 1024 * 1024, mb: 16, relay: true });
+  });
+  it("measures in the same MB as the size (1 MB = 1024 × 1024 bytes)", () => {
+    expect(speedMBps({ bytes: 64 * 1024 * 1024, ms: 1000, mbPerSec: 67.1 })).toBe(64);
+    expect(speedMBps({ bytes: 16 * 1024 * 1024, ms: 4000, mbPerSec: 4.19 })).toBe(4);
+    expect(speedMBps({ bytes: 1024, ms: 0, mbPerSec: 0 })).toBe(0);
+  });
+});
+
+describe("selfOfflineError", () => {
+  it("blames this device's connection, not the other device", () => {
+    expect(selfOfflineError).toEqual({
+      title: "Lost the connection",
+      body: "Check you're online, then make a new code.",
+    });
   });
 });

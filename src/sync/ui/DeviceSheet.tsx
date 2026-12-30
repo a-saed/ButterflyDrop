@@ -1,11 +1,20 @@
 import { useState } from "react";
-import { Gauge, Trash2 } from "lucide-react";
+import { Gauge, Square, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Progress } from "@/components/ui/progress";
 import { cn } from "@/lib/utils";
-import { DEFAULT_SPEED_TEST_BYTES, type DeviceView } from "../core/client";
-import { deviceStatus, platformDetail, formatLatency, formatSpeed, pairedOn, statusTone } from "./copy";
+import type { DeviceView } from "../core/client";
+import {
+  deviceStatus,
+  formatLatency,
+  formatSpeed,
+  pairedOn,
+  platformDetail,
+  speedMBps,
+  speedTestPlan,
+  statusTone,
+} from "./copy";
 import { CrossFade, PlatformIcon, StatusDot } from "./parts";
 import type { SpeedState } from "./speedTests";
 
@@ -15,9 +24,6 @@ export const SHEET_CLASSES =
   "pb-[max(1rem,env(safe-area-inset-bottom))] " +
   "sm:top-[50%] sm:bottom-auto sm:left-[50%] sm:translate-x-[-50%] sm:translate-y-[-50%] sm:max-w-[420px] sm:rounded-2xl sm:border sm:pb-0";
 
-// Binary megabytes, as people read file sizes (64 MB).
-const TEST_MB = Math.round(DEFAULT_SPEED_TEST_BYTES / (1024 * 1024));
-
 export function DeviceSheet({
   device,
   open,
@@ -25,6 +31,7 @@ export function DeviceSheet({
   now,
   speed,
   onTestSpeed,
+  onCancelSpeed,
   onRemove,
 }: {
   device: DeviceView | null;
@@ -32,7 +39,8 @@ export function DeviceSheet({
   onOpenChange: (open: boolean) => void;
   now: number;
   speed: SpeedState;
-  onTestSpeed: () => void;
+  onTestSpeed: (bytes: number) => void;
+  onCancelSpeed: () => void;
   onRemove: () => void;
 }) {
   return (
@@ -45,6 +53,7 @@ export function DeviceSheet({
             now={now}
             speed={speed}
             onTestSpeed={onTestSpeed}
+            onCancelSpeed={onCancelSpeed}
             onRemove={onRemove}
           />
         )}
@@ -58,17 +67,21 @@ function SheetBody({
   now,
   speed,
   onTestSpeed,
+  onCancelSpeed,
   onRemove,
 }: {
   device: DeviceView;
   now: number;
   speed: SpeedState;
-  onTestSpeed: () => void;
+  onTestSpeed: (bytes: number) => void;
+  onCancelSpeed: () => void;
   onRemove: () => void;
 }) {
   const [confirming, setConfirming] = useState(false);
   const tone = statusTone(device);
   const connected = tone === "connected";
+  const plan = speedTestPlan(device.path);
+  const running = speed.kind === "running";
 
   return (
     <>
@@ -100,30 +113,36 @@ function SheetBody({
           <div className="min-w-0">
             <p className="text-sm font-semibold">Connection speed</p>
             <p className="mt-0.5 text-xs text-muted-foreground">
-              {connected
-                ? `Sends ${TEST_MB} MB of test data to ${device.name} and times it.`
-                : `Available while ${device.name} is connected.`}
+              {!connected
+                ? `Available while ${device.name} is connected.`
+                : plan.relay
+                  ? `This connection goes through a relay, so the test sends only ${plan.mb} MB.`
+                  : `Sends ${plan.mb} MB of test data to ${device.name} and times it.`}
             </p>
           </div>
-          <Button
-            size="sm"
-            variant={speed.kind === "done" ? "outline" : "default"}
-            disabled={!connected || speed.kind === "running"}
-            onClick={onTestSpeed}
-            className="shrink-0"
-          >
-            <Gauge aria-hidden />
-            {speed.kind === "done" || speed.kind === "error" ? "Test again" : "Test speed"}
-          </Button>
+          {running ? (
+            <Button size="sm" variant="outline" onClick={onCancelSpeed} className="shrink-0">
+              <Square aria-hidden className="fill-current" />
+              Cancel
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              variant={speed.kind === "idle" ? "default" : "outline"}
+              disabled={!connected}
+              onClick={() => onTestSpeed(plan.bytes)}
+              className="shrink-0"
+            >
+              <Gauge aria-hidden />
+              {speed.kind === "idle" ? "Test speed" : "Test again"}
+            </Button>
+          )}
         </div>
-        <div className="mt-3 flex h-8 items-center" aria-live="polite">
+        {/* Visible progress is not a live region; the sr-only line below speaks once per change. */}
+        <div className="mt-3 flex h-8 items-center">
           {speed.kind === "running" && (
-            <div className="sync-fade-in w-full">
-              <Progress
-                value={Math.round(speed.fraction * 100)}
-                aria-label={`Testing speed with ${device.name}`}
-                className="h-1.5"
-              />
+            <div className="sync-fade-in w-full" aria-hidden>
+              <Progress value={Math.round(speed.fraction * 100)} className="h-1.5" />
               <p className="mt-1.5 text-[11px] text-muted-foreground tabular-nums">
                 {speed.fraction < 1 ? `Testing… ${Math.round(speed.fraction * 100)}%` : "Finishing…"}
               </p>
@@ -131,14 +150,18 @@ function SheetBody({
           )}
           {speed.kind === "done" && (
             <p className="sync-pop flex items-baseline gap-2">
-              <span className="text-2xl font-bold tracking-tight tabular-nums">{formatSpeed(speed.result.mbPerSec)}</span>
+              <span className="text-2xl font-bold tracking-tight tabular-nums">{formatSpeed(speedMBps(speed.result))}</span>
               <span className="text-xs text-muted-foreground">to {device.name}</span>
             </p>
           )}
           {speed.kind === "error" && (
             <p className="sync-fade-in text-xs text-muted-foreground">The test didn't finish. Try again.</p>
           )}
+          {speed.kind === "cancelled" && <p className="sync-fade-in text-xs text-muted-foreground">Test cancelled.</p>}
         </div>
+        <p className="sr-only" aria-live="polite" aria-atomic>
+          {speedAnnouncement(speed, device.name)}
+        </p>
       </div>
 
       <div className="mx-4 mt-3 mb-4 sm:mx-5 sm:mb-5">
@@ -174,4 +197,20 @@ function SheetBody({
       </div>
     </>
   );
+}
+
+/** Changes once per state, never per progress frame. */
+function speedAnnouncement(speed: SpeedState, name: string): string {
+  switch (speed.kind) {
+    case "running":
+      return "Testing speed…";
+    case "done":
+      return `Speed to ${name}: ${formatSpeed(speedMBps(speed.result))}`;
+    case "error":
+      return "The speed test didn't finish.";
+    case "cancelled":
+      return "Speed test cancelled.";
+    case "idle":
+      return "";
+  }
 }

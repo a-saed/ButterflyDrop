@@ -19,8 +19,21 @@ const SCREENS = {
   },
 } as const;
 
-export function StatusScreen({ status }: { status: "other-tab" | "unsupported" | "error" }) {
-  const { Icon, title, body } = SCREENS[status];
+/** Opened from a pairing link while another tab holds the engine: the link waits in memory. */
+const PAIRING_OTHER_TAB = {
+  Icon: AppWindow,
+  title: "Finish pairing in this tab",
+  body: "Close the other Butterfly Drop tab — this one carries on and pairs automatically.",
+} as const;
+
+export function StatusScreen({
+  status,
+  pairingPending = false,
+}: {
+  status: "other-tab" | "unsupported" | "error";
+  pairingPending?: boolean;
+}) {
+  const { Icon, title, body } = status === "other-tab" && pairingPending ? PAIRING_OTHER_TAB : SCREENS[status];
   return (
     <section
       className="sync-rise-in mx-auto mt-[12vh] flex max-w-sm flex-col items-center rounded-3xl border border-border/50 bg-background/80 px-6 py-10 text-center shadow-sm backdrop-blur-xl"
@@ -68,6 +81,15 @@ export function HomeSkeleton() {
         ))}
       </div>
       <div className={`${block} h-24 rounded-2xl`} />
+    </div>
+  );
+}
+
+/** The Sync tab's page frame (shared by the lazy home and its loading fallback). */
+export function SyncShell({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="mx-auto w-full max-w-3xl px-4 pt-6 pb-[max(2rem,env(safe-area-inset-bottom))] sm:px-6 sm:pt-8">
+      {children}
     </div>
   );
 }
