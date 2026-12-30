@@ -482,6 +482,7 @@ describe("lifetime", () => {
     expect(record).toMatchObject({ name: "Photos", headSeq: 0, scannedSeq: 0, lastStamp: 42 });
     expect(record.epoch).not.toBe("e1");
     expect(record.epoch).not.toBe("");
+    expect(record.epoch).toMatch(/^[A-Za-z0-9_-]{22}$/);
     expect(await db.allRows(F)).toEqual(new Map());
     expect(await db.listPending(F)).toEqual([]);
     expect(await db.findChunk(F, "chunk-a")).toEqual([]);

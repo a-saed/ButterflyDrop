@@ -1,5 +1,5 @@
-import { nanoid } from "nanoid";
 import { req } from "../core/db";
+import { randomB64url } from "../core/encoding";
 import { compareVv } from "./versions";
 import type { Cursor, DeviceId, Entry, FolderRecord, Hash, LocalRow, Observed, PendingRow } from "./types";
 
@@ -190,7 +190,7 @@ export async function openFolderDb(name = "butterfly-sync-folders"): Promise<Fol
         tx.objectStore("cursors").delete(under(id));
         const folders = tx.objectStore("folders");
         const folder = (await req(folders.get(id))) as FolderRecord | undefined;
-        if (folder) folders.put({ ...folder, headSeq: 0, scannedSeq: 0, epoch: nanoid() });
+        if (folder) folders.put({ ...folder, headSeq: 0, scannedSeq: 0, epoch: randomB64url(16) });
       }),
 
     getRow: async (id, path) => {
