@@ -303,12 +303,25 @@ export class SyncClient {
     this.changed();
   }
 
-  runSpeedTest(deviceId: string, bytes = DEFAULT_SPEED_TEST_BYTES, onProgress?: (sent: number) => void): Promise<SpeedResult> {
+  /** `opts.signal` lets the caller cancel; the client also aborts on link loss, removal and stop. */
+  runSpeedTest(
+    deviceId: string,
+    bytes = DEFAULT_SPEED_TEST_BYTES,
+    onProgress?: (sent: number) => void,
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<SpeedResult> {
     const e = this.entries.get(deviceId);
     if (!e) return Promise.reject(new Error("That device isn't paired"));
     const ac = new AbortController();
+    const outer = opts.signal;
+    const onOuterAbort = () => ac.abort();
+    if (outer?.aborted) ac.abort();
+    else outer?.addEventListener("abort", onOuterAbort, { once: true });
     e.speedTests.add(ac);
-    return runSpeedTest(e.peer, bytes, onProgress, { signal: ac.signal }).finally(() => e.speedTests.delete(ac));
+    return runSpeedTest(e.peer, bytes, onProgress, { signal: ac.signal }).finally(() => {
+      e.speedTests.delete(ac);
+      outer?.removeEventListener("abort", onOuterAbort);
+    });
   }
 
   // ── devices ────────────────────────────────────────────────────────────

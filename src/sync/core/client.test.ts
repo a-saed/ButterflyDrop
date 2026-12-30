@@ -362,6 +362,29 @@ describe("SyncClient", () => {
     expect(String(err2)).toMatch(/cancelled/);
   });
 
+  it("a caller's AbortSignal cancels a running speed test", async () => {
+    const a = side();
+    const b = side();
+    await startAll(a, b);
+    await pair(a, b);
+    await settle(() => linked(a, b));
+    stallAndMuteLink(a, b);
+    const ac = new AbortController();
+    let err: unknown = null;
+    void a.client
+      .runSpeedTest(snap(b).self!.deviceId, 4 * 1024 * 1024, undefined, { signal: ac.signal })
+      .catch((e) => (err = e));
+    await settle();
+    expect(err).toBeNull();
+    ac.abort();
+    await settle(() => err !== null);
+    expect(String(err)).toMatch(/cancelled/);
+    // Already-aborted signals reject straight away.
+    await expect(
+      a.client.runSpeedTest(snap(b).self!.deviceId, 1024, undefined, { signal: ac.signal }),
+    ).rejects.toThrow(/cancelled/);
+  });
+
   it("persists lastSeenAt about once a minute while connected", async () => {
     const a = side();
     const b = side();
