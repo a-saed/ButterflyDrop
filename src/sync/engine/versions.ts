@@ -26,7 +26,7 @@ export function joinVv(a: Vv, b: Vv): Vv {
   return Object.fromEntries(ids(a, b).map((id) => [id, Math.max(count(a, id), count(b, id))]));
 }
 
-const sameContent = (a: Entry, b: Entry) =>
+export const sameContent = (a: Entry, b: Entry) =>
   a.deleted || b.deleted ? a.deleted === b.deleted : a.kind === b.kind && a.hash === b.hash;
 
 // > 0 when a beats b; 0 only if mtime, author and hash all tie.
