@@ -406,6 +406,18 @@ describe("scanFolder", () => {
     expect(await r.head()).toBe(11);
   });
 
+  it("counts a wiped store as emptied although the user then deleted a file that arrived after", async () => {
+    const r = await rig();
+    for (let i = 0; i < 10; i++) r.write(`f${i}`);
+    await r.scan();
+    r.wipe();
+    await r.apply("x");
+    await r.apply("y");
+    r.store.userDelete("y");
+    expect((await r.scan()).emptied).toBe(true);
+    expect(await r.head()).toBe(12);
+  });
+
   it("counts a wipe after a first scan that died between batches as emptied", async () => {
     const r = await rig();
     for (let i = 0; i < 250; i++) r.store.userWrite(`f${i}`, `${i}`);

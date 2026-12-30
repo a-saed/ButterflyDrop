@@ -94,13 +94,11 @@ async function hashStored(store: LocalStore, path: string) {
 /** Files are missing, and nothing is left but what the applier wrote into the store after them. */
 function looksEmptied(listed: Map<string, Listed>, rows: Map<string, LocalRow>, scannedSeq: number): boolean {
   const missing = [...rows.values()].filter((r) => isLiveFile(r) && !listed.has(r.entry.path));
-  if (missing.length < EMPTIED_MIN_FILES) return false;
+  if (listed.size === 0) return missing.length >= EMPTIED_MIN_FILES;
 
-  // Not scannedSeq alone: the wipe may come before any scan has seen the files.
-  const since = missing.reduce((max, r) => Math.max(max, r.localSeq), scannedSeq);
   const written = (path: string) => {
     const row = rows.get(path);
-    return row !== undefined && !row.entry.deleted && row.localSeq > since;
+    return row !== undefined && !row.entry.deleted && row.localSeq > scannedSeq;
   };
   // Writing a file recreates its parent dirs without journaling them again.
   const parents = new Set<string>();
@@ -108,7 +106,13 @@ function looksEmptied(listed: Map<string, Listed>, rows: Map<string, LocalRow>, 
     if (kind !== "file" || !written(path)) continue;
     for (let at = path.indexOf("/"); at >= 0; at = path.indexOf("/", at + 1)) parents.add(path.slice(0, at));
   }
-  return [...listed.values()].every((x) => written(x.path) || (x.kind === "dir" && parents.has(x.path)));
+  let oldest = Infinity;
+  for (const { path, kind } of listed.values()) {
+    if (written(path)) oldest = Math.min(oldest, rows.get(path)!.localSeq);
+    else if (kind !== "dir" || !parents.has(path)) return false;
+  }
+  // Only what was journaled before everything still here can have been lost with the store's old content.
+  return missing.filter((r) => r.localSeq < oldest).length >= EMPTIED_MIN_FILES;
 }
 
 /** The caller holds the folder's lane. */
