@@ -101,21 +101,21 @@ function looksEmptied(listed: Map<string, Listed>, rows: Map<string, LocalRow>, 
 
   const written = (path: string) => {
     const row = rows.get(path);
-    return row !== undefined && !row.entry.deleted && row.localSeq > scannedSeq;
+    return row !== undefined && !row.entry.deleted && row.contentSeq > scannedSeq;
   };
-  // Writing a file recreates its parent dirs without journaling them again.
+  // Writing a file or a dir recreates its parent dirs without journaling them again.
   const parents = new Set<string>();
-  for (const { path, kind } of listed.values()) {
-    if (kind !== "file" || !written(path)) continue;
+  for (const { path } of listed.values()) {
+    if (!written(path)) continue;
     for (let at = path.indexOf("/"); at >= 0; at = path.indexOf("/", at + 1)) parents.add(path.slice(0, at));
   }
   let oldest = Infinity;
   for (const { path, kind } of listed.values()) {
-    if (written(path)) oldest = Math.min(oldest, rows.get(path)!.localSeq);
+    if (written(path)) oldest = Math.min(oldest, rows.get(path)!.contentSeq);
     else if (kind !== "dir" || !parents.has(path)) return false;
   }
-  // Only what was journaled before everything still here can have been lost with the store's old content.
-  return missing.filter((r) => r.localSeq < oldest).length >= EMPTIED_MIN_FILES;
+  // Only what was stored before everything still here can have been lost with the store's old content.
+  return missing.filter((r) => r.contentSeq < oldest).length >= EMPTIED_MIN_FILES;
 }
 
 /** The caller holds the folder's lane. */

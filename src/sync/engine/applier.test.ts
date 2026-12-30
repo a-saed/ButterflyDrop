@@ -6,7 +6,7 @@ import { applyPending, type ApplyDeps, type ApplyResult } from "./applier";
 import { openFolderDb, type FolderDb } from "./folderDb";
 import { hashFile, sha256, verifyChunk } from "./hasher";
 import { conflictPath } from "./paths";
-import { scanFolder } from "./scanner";
+import { scanFolder, type ScanResult } from "./scanner";
 import type { ChunkRef, Entry, Vv } from "./types";
 import { compareVv } from "./versions";
 
@@ -74,7 +74,9 @@ interface Device {
   cache: MemoryChunkCache;
   clock: { now: number };
   power: Power;
-  scan(): ReturnType<typeof scanFolder>;
+  /** As the engine does it, but a folder that looks emptied is confirmed if files really are gone. */
+  scan(): Promise<ScanResult>;
+  scanOnce(): Promise<ScanResult>;
   apply(): Promise<ApplyResult>;
   write(path: string, content: string | Uint8Array): void;
   entry(path: string): Promise<Entry | undefined>;
@@ -111,7 +113,6 @@ async function device(id: string, start = 1_000_000): Promise<Device> {
     me: id,
     now: () => clock.now,
     settle: async () => {},
-    allowEmpty: true,
   };
   let offers = 0;
   return {
@@ -121,7 +122,15 @@ async function device(id: string, start = 1_000_000): Promise<Device> {
     cache,
     clock,
     power,
-    scan: () => scanFolder(F, deps),
+    scanOnce: () => scanFolder(F, deps),
+    scan: async () => {
+      const result = await scanFolder(F, deps);
+      if (!result.emptied) return result;
+      const files = store.files();
+      const live = [...(await db.allRows(F)).values()].filter((r) => !r.entry.deleted && r.entry.kind === "file");
+      expect(live.filter((r) => !files.has(r.entry.path)).length).toBeGreaterThanOrEqual(3);
+      return scanFolder(F, { ...deps, allowEmpty: true });
+    },
     apply: () => applyPending(F, deps),
     write: (path, content) => {
       clock.now += 1;
@@ -417,6 +426,21 @@ describe("applyPending: files", () => {
       expect((await d.db.listPending(F))[0].error).toBeTruthy();
       expect(await d.text("a")).toBe("good");
       expect((await d.scan()).changed).toBe(0);
+    }
+  });
+
+  it("a wrong chunk size gets an error, wherever the chunk is, and spoils nothing", async () => {
+    for (const where of ["cache", "store"]) {
+      const d = await device("me");
+      const good = await file("old", "content", { peer: 1 });
+      if (where === "store") await d.offer("peer", good);
+      await cached(d, "content");
+      await d.apply();
+      const wrong = { ...good, path: "new", size: 9, chunks: [{ hash: good.chunks[0].hash, size: 9 }] };
+      await d.offer("peer", wrong);
+      expect(await d.apply()).toEqual({ applied: 0, conflicts: [], missing: [], rescan: false });
+      expect((await d.db.listPending(F))[0].error).toContain("size");
+      expect(await d.cache.has(good.chunks[0].hash)).toBe(where === "cache");
     }
   });
 
@@ -753,6 +777,88 @@ describe("applyPending: conflicts", () => {
     expect(await a.apply()).toMatchObject({ applied: 0, rescan: true });
     expect((await a.db.listPending(F))[0].error).toBeTruthy();
   });
+
+  it("a losing file whose bytes changed under the same size and time gets an error until it is edited", async () => {
+    const { a, b } = await conflict();
+    const real = a.store.readRange.bind(a.store);
+    const spy = vi.spyOn(a.store, "readRange").mockImplementation(async (...args) => {
+      const data = await real(...args);
+      if (args[0] === "n.txt") data[0] ^= 1;
+      return data;
+    });
+    await ship(b, a);
+    await cached(a, "from B");
+    for (let i = 0; i < 2; i++) {
+      expect(await a.apply()).toMatchObject({ applied: 0, conflicts: [], rescan: true });
+      expect((await a.db.listPending(F))[0].error).toContain("n.txt");
+      expect((await a.scan()).changed).toBe(0);
+    }
+    spy.mockRestore();
+    expect((await a.apply()).applied).toBe(1);
+    expect(await a.db.listPending(F)).toEqual([]);
+  });
+});
+
+describe("applyPending: a store that lost its files", () => {
+  async function withFiles(...paths: string[]) {
+    const d = await device("me");
+    for (const p of paths) d.write(p, `mine ${p}`);
+    await d.scan();
+    return d;
+  }
+  const loser = (path: string) => file(path, `theirs ${path}`, { peer: 1 }, { mtime: 1 });
+
+  it("a wipe is still noticed when losing versions of the lost files arrive", async () => {
+    const d = await withFiles("b", "c", "d", "e");
+    for (const p of ["b", "c", "d", "e"]) d.store.userDelete(p);
+    await d.offer("peer", await file("a", "new", { peer: 2 }), ...(await Promise.all(["b", "c", "d", "e"].map(loser))));
+    await cached(d, "new");
+    expect(await d.apply()).toMatchObject({ applied: 1, rescan: true });
+    expect(await d.db.listPending(F)).toHaveLength(4);
+    const head = await d.head();
+    expect(await d.scanOnce()).toMatchObject({ changed: 0, emptied: true });
+    expect(await d.head()).toBe(head);
+  });
+
+  it("a wipe is still noticed when a new dir brings back its old parent", async () => {
+    const d = await withFiles("p/x", "y", "z");
+    for (const p of ["p", "y", "z"]) d.store.userDelete(p);
+    await d.offer("peer", dir("p/q", { peer: 2 }));
+    expect((await d.apply()).applied).toBe(1);
+    expect([...d.store.files().keys()]).toEqual(["p", "p/q"]);
+    expect(await d.scanOnce()).toMatchObject({ changed: 0, emptied: true });
+  });
+
+  it("a losing version waits for a scan when our file was edited", async () => {
+    const d = await withFiles("b");
+    d.write("b", "edited");
+    await d.offer("peer", await loser("b"));
+    expect(await d.apply()).toMatchObject({ applied: 0, rescan: true });
+    expect(await d.db.listPending(F)).toHaveLength(1);
+  });
+
+  it("a file that was only announced again, or got new metadata, does not make deletes look like a wipe", async () => {
+    const newMetadata = await file("b", "mine b", { peer: 1 }, { mtime: 9e12 });
+    for (const e of [await loser("b"), newMetadata]) {
+      const d = await withFiles("b", "c", "d", "e");
+      await d.offer("peer", e);
+      expect(await d.apply()).toMatchObject({ missing: [], rescan: false });
+      expect(await d.head()).toBe(5);
+      for (const p of ["c", "d", "e"]) d.store.userDelete(p);
+      expect(await d.scanOnce()).toMatchObject({ changed: 3, emptied: false });
+    }
+  });
+
+  it("nor does a dir that was only kept or got new metadata", async () => {
+    for (const e of [dir("d", { peer: 1 }, 9e12), tombstone("d", { me: 9e12 }, "dir")]) {
+      const d = await withFiles("d/a", "x", "y", "z");
+      await d.offer("peer", e);
+      expect((await d.apply()).applied).toBe(1);
+      expect((await d.entry("d"))!.deleted).toBe(false);
+      for (const p of ["d/a", "x", "y", "z"]) d.store.userDelete(p);
+      expect(await d.scanOnce()).toMatchObject({ changed: 4, emptied: false });
+    }
+  });
 });
 
 describe("applyPending: folders and deletes", () => {
@@ -810,6 +916,28 @@ describe("applyPending: folders and deletes", () => {
     expect(await b.db.listPending(F)).toEqual([]);
     expect([...b.store.files().keys()].sort()).toEqual(["d", "d/.DS_Store"]);
     expect([...a.store.files().keys()]).toEqual(["d"]);
+  });
+
+  it("a deleted dir with a file no scan can read gets an error, which goes once it can be read", async () => {
+    const [a, b] = [await device("A"), await device("B")];
+    a.write("d/x", "v1");
+    await syncAll(a, b);
+    b.write("d/locked", "mine");
+    b.store.failOn.read = (path) => (path === "d/locked" ? new Error("denied") : null);
+    a.store.userDelete("d");
+    await a.scan();
+    await ship(a, b);
+    for (let i = 0; i < 2; i++) {
+      expect((await b.apply()).rescan).toBe(true);
+      const [row, ...others] = await b.db.listPending(F);
+      expect(others).toEqual([]);
+      expect(row.error).toMatch(/^d /);
+      expect((await b.scan()).skipped).toEqual(["d/locked"]);
+    }
+    b.store.failOn = {};
+    await syncAll(a, b);
+    await expectConverged(a, b);
+    expect(await a.text("d/locked")).toBe("mine");
   });
 
   it("a dir waits for a child whose delete failed", async () => {
@@ -979,16 +1107,36 @@ describe("applyPending: random histories", () => {
     };
     const pick = <T>(items: T[]) => items[random(items.length)];
     const devices = [await device("A", 5000), await device("B", 5000 + random(200)), await device("C", 5000)];
-    const paths = ["p", "p/q", "p/q/r", "x", "d/y"];
+    // Half of the histories have enough files for a wipe to be noticed.
+    const roomy = seed % 2 === 0;
+    const paths = ["p", "p/q", "p/q/r", "x", "d/y", ...(roomy ? ["k", "l", "d/m", "d/n", "o"] : [])];
     const alive = new Set<string>();
     let serial = 0;
 
     const replaced = (d: Device, path: string) => {
       for (const [p, hash] of d.store.files()) if (p === path || p.startsWith(`${path}/`)) alive.delete(hash);
     };
+    /** The folder's disk is away for a while; the applier may run before anybody notices. */
+    const wipe = async (d: Device) => {
+      await d.scan();
+      const rows = [...(await d.db.allRows(F)).values()].filter((r) => !r.entry.deleted);
+      if (rows.filter((r) => r.entry.kind === "file").length < 3) return false;
+      const { nodes } = d.store as unknown as { nodes: Map<string, unknown> };
+      const before = new Map(nodes);
+      nodes.clear();
+      for (const from of devices) if (from !== d && random(2) === 0) await ship(from, d);
+      for (let n = random(3); n > 0; n--) await d.apply();
+      const head = await d.head();
+      expect((await d.scanOnce()).emptied).toBe(true);
+      expect(await d.head()).toBe(head);
+      for (const [path, node] of before) nodes.set(path, node);
+      return true;
+    };
+    let wipes = 0;
     for (let i = 0; i < steps; i++) {
       const d = pick(devices);
       d.clock.now += random(40);
+      if (roomy && random(8) === 0 && (await wipe(d))) wipes++;
       const action = random(12);
       if (action < 4) {
         const path = pick(paths);
@@ -1030,15 +1178,18 @@ describe("applyPending: random histories", () => {
     const left = new Set(devices[0].store.files().values());
     expect([...alive].filter((hash) => !left.has(hash))).toEqual([]);
     for (const d of devices) d.db.close();
+    return wipes;
   }
 
   const from = Number(process.env.SEED ?? 1);
   const count = Number(process.env.SEEDS ?? 40);
-  it("converge and lose nothing", { timeout: 0 }, async () => {
+  it("converge and lose nothing", { timeout: 600_000 }, async () => {
+    let wipes = 0;
     for (let seed = from; seed < from + count; seed++) {
-      await history(seed, 30).catch((error: unknown) => {
+      wipes += await history(seed, 30).catch((error: unknown) => {
         throw new Error(`seed ${seed}: ${String(error)}`, { cause: error });
       });
     }
+    if (count >= 40) expect(wipes).toBeGreaterThan(10);
   });
 });

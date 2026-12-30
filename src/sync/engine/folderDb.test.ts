@@ -158,13 +158,27 @@ describe("journal", () => {
     expect(await db.getFolder(F)).toMatchObject({ lastStamp: 100, headSeq: 2, scannedSeq: 2 });
   });
 
+  it("contentSeq follows localSeq, except for a commit that did not change the store", async () => {
+    const db = await setup();
+    const seqs = async () => {
+      const { localSeq, contentSeq } = (await db.getRow(F, "a"))!;
+      return [localSeq, contentSeq];
+    };
+    await db.commit(F, [{ entry: entry("b"), observed: null }, { entry: entry("a"), observed: null, sameContent: true }]);
+    expect(await seqs()).toEqual([2, 2]);
+    await db.commit(F, [{ entry: entry("a"), observed: null, sameContent: true }]);
+    expect(await seqs()).toEqual([3, 2]);
+    await db.commit(F, [{ entry: entry("a"), observed: null }]);
+    expect(await seqs()).toEqual([4, 4]);
+  });
+
   it("returns rows without the internal columns and keeps folders apart", async () => {
     const db = await setup();
     await db.updateFolder("folder-2", () => folder({ folderId: "folder-2" }));
     await db.commit(F, [change(entry("a"))]);
     await db.commit("folder-2", [change(entry("z"))]);
 
-    const row = { folderId: F, entry: entry("a"), localSeq: 1, observed: { size: 3, mtime: 1 } };
+    const row = { folderId: F, entry: entry("a"), localSeq: 1, contentSeq: 1, observed: { size: 3, mtime: 1 } };
     expect(await db.getRow(F, "a")).toStrictEqual(row);
     expect(await db.allRows(F)).toStrictEqual(new Map([["a", row]]));
     expect(await db.journal(F, 0, 100)).toStrictEqual([row]);

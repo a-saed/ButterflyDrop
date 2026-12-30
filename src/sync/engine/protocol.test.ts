@@ -233,6 +233,7 @@ describe("batchEntries", () => {
     folderId: FOLDER,
     entry: dir({ path, ...over }),
     localSeq: 1,
+    contentSeq: 1,
     observed: null,
   });
   const jsonBytes = (batch: LocalRow[]) => new TextEncoder().encode(JSON.stringify(batch.map((r) => r.entry))).length;

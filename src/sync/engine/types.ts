@@ -29,6 +29,11 @@ export interface LocalRow {
   folderId: string;
   entry: Entry;
   localSeq: number;
+  /**
+   * The localSeq at which what is stored here was last written by the applier or found by a scan. localSeq
+   * also moves when only the entry is journaled again. Never sent to peers.
+   */
+  contentSeq: number;
   observed: Observed | null;
 }
 

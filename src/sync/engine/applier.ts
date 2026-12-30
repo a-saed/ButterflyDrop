@@ -1,4 +1,4 @@
-import { ChunkSource, hashAt, isAsIndexed, MissingChunkError, storedContent, writeContent } from "./content";
+import { ChunkSource, hashAt, isAsIndexed, MissingChunkError, storedContent, StuckError, writeContent } from "./content";
 import type { RowChange } from "./folderDb";
 import { conflictPath, isIgnored, normalisePath } from "./paths";
 import type { ScanDeps } from "./scanner";
@@ -121,9 +121,7 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
       if (!found) {
         observed = await writeContent(d.store, entry, source, null);
       } else if (found.kind === "dir" || (await hashAt(d.store, path)) !== hash) {
-        rescan = true;
-        // No scan can solve this once the index knows what is there, so the user has to hear of it.
-        if (known) throw new Error(`something else is stored at ${path}`);
+        if (known) throw new StuckError(`something else is stored at ${path}`);
         throw new ChangedError(path);
       } else {
         // The copy a crash cut off before its commit.
@@ -143,7 +141,7 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
       const found = await d.store.stat(parent);
       if (found?.kind === "file" || isLiveFile(row)) {
         if (!isLiveFile(row) || !isAsIndexed(row, found)) throw new ChangedError(parent);
-        await keepCopy(row.entry, storedContent(d.store, row.entry));
+        await keepCopy(row.entry, storedContent(d.store, row));
         await d.store.trash(parent, row.observed!);
         await d.store.mkdir(parent);
         await commit(dirAt(row.entry, row.entry.vv));
@@ -172,7 +170,8 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
     } catch (error) {
       if (!(error instanceof NotEmptyError)) throw error;
       if (await holdsUnsynced(path)) return false;
-      throw new ChangedError(path);
+      // Most likely a new file, but a file that no scan can read would keep us here.
+      throw new StuckError(`${path} holds files that are not synced yet`);
     }
     knownDirs.delete(path);
     return true;
@@ -187,7 +186,9 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
     } else if (isLive(local)) {
       const hasChild = await d.db.hasLiveChild(folderId, path);
       if (hasChild && awaitingDeletes.has(path)) return "waiting";
-      if (hasChild || !(await removeDir(path))) return finish(row, dirAt(local.entry, vv));
+      if (hasChild || !(await removeDir(path))) {
+        return finish(row, { ...dirAt(local.entry, vv), sameContent: true });
+      }
     }
     return finish(row, { entry: { ...row.entry, vv }, observed: null });
   }
@@ -199,7 +200,7 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
     const madeForChild = !isLive(local) && found?.kind === "dir";
     if (!madeForChild && !isAsIndexed(local, found)) throw new ChangedError(path);
     if (isLiveFile(local)) {
-      if (copyLocal) await keepCopy(local.entry, storedContent(d.store, local.entry));
+      if (copyLocal) await keepCopy(local.entry, storedContent(d.store, local));
       else await chunks.rescue(local.entry, row.entry);
       await d.store.trash(path, local.observed!);
     }
@@ -207,7 +208,8 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
       await makeParentsDirs(path);
       await d.store.mkdir(path);
     }
-    return finish(row, { entry: { ...row.entry, vv }, observed: null });
+    const sameContent = isLive(local) && found?.kind === "dir";
+    return finish(row, { entry: { ...row.entry, vv }, observed: null, sameContent });
   }
 
   /** A file for a path where the store has a dir. The dir goes if it is empty; else the file moves aside. */
@@ -220,7 +222,7 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
     if (!hasChild && !isLive(local)) throw new ChangedError(path);
     if (hasChild || !(await removeDir(path))) {
       await keepCopy(row.entry, chunks.content(row.entry));
-      return finish(row, dirAt(row.entry, vv));
+      return finish(row, { ...dirAt(row.entry, vv), sameContent: isLive(local) });
     }
     const observed = await writeContent(d.store, row.entry, chunks.content(row.entry), null);
     return finish(row, { entry: { ...row.entry, vv }, observed });
@@ -233,7 +235,8 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
       if (!isAsIndexed(local, await d.store.stat(path))) throw new ChangedError(path);
       // Ours are known to be right; the peer's sizes have not been checked against the content.
       const { size, chunks: refs } = local.entry;
-      return finish(row, { entry: { ...row.entry, size, chunks: refs, vv }, observed: local.observed });
+      const entry: Entry = { ...row.entry, size, chunks: refs, vv };
+      return finish(row, { entry, observed: local.observed, sameContent: true });
     }
 
     const lacking = await chunks.missing(row.entry.chunks);
@@ -243,7 +246,7 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
     if (found?.kind === "dir" && !isLiveFile(local)) return applyFileOverDir(u, last);
     if (!isAsIndexed(local, found)) throw new ChangedError(path);
     if (!isLiveFile(local)) await makeParentsDirs(path);
-    else if (copyLocal) await keepCopy(local.entry, storedContent(d.store, local.entry));
+    else if (copyLocal) await keepCopy(local.entry, storedContent(d.store, local));
     else await chunks.rescue(local.entry, row.entry);
 
     const expected = isLiveFile(local) ? local.observed : null;
@@ -259,8 +262,14 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
       // Our version won and stays as it is, but it is journaled again: the peer may have refused it for one it
       // has since replaced or deleted, and without a newer seq it would never look at ours again.
       // vv stays too: joining is only for the side that has saved the loser's copy. Once per pass is enough.
-      if (local && !supersedes(local.entry, entry) && !touched.has(entry.path)) await commit({ entry: local.entry, observed: local.observed }, [row]);
-      else await d.db.dropPending(row);
+      if (local && !supersedes(local.entry, entry) && !touched.has(entry.path)) {
+        // Never announce a file that may be gone.
+        const current = !isLive(local) || isAsIndexed(local, await d.store.stat(entry.path));
+        if (!current) throw new ChangedError(entry.path);
+        await commit({ entry: local.entry, observed: local.observed, sameContent: true }, [row]);
+      } else {
+        await d.db.dropPending(row);
+      }
       await chunks.release(row);
       return "done";
     }
@@ -294,7 +303,7 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
       return outcome;
     } catch (error) {
       const changed = error instanceof ChangedError || error instanceof NotFoundError;
-      if (changed) rescan = true;
+      if (changed || error instanceof StuckError) rescan = true;
       await setError(row, changed ? undefined : error instanceof Error ? error.message : String(error));
       return "failed";
     }

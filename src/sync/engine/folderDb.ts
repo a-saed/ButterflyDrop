@@ -3,7 +3,12 @@ import { randomB64url } from "../core/encoding";
 import { compareVv } from "./versions";
 import type { Cursor, DeviceId, Entry, FolderRecord, Hash, LocalRow, Observed, PendingRow } from "./types";
 
-export type RowChange = { entry: Entry; observed: Observed | null };
+export type RowChange = {
+  entry: Entry;
+  observed: Observed | null;
+  /** The store was not changed: keep the row's contentSeq. */
+  sameContent?: boolean;
+};
 
 export interface FolderDb {
   listFolders(): Promise<FolderRecord[]>;
@@ -57,19 +62,26 @@ const under = (...prefix: string[]) => IDBKeyRange.bound(prefix, [...prefix, []]
 
 const chunkKey = (id: string, hash: Hash) => `${id}:${hash}`;
 
-const toStored = (folderId: string, { entry, observed }: RowChange, localSeq: number): StoredRow => ({
+const toStored = (
+  folderId: string,
+  { entry, observed }: RowChange,
+  localSeq: number,
+  contentSeq: number,
+): StoredRow => ({
   folderId,
   path: entry.path,
   entry,
   localSeq,
+  contentSeq,
   observed,
   chunkKeys: entry.deleted ? [] : [...new Set(entry.chunks.map((c) => chunkKey(folderId, c.hash)))],
 });
 
-const toRow = ({ folderId, entry, localSeq, observed }: StoredRow): LocalRow => ({
+const toRow = ({ folderId, entry, localSeq, contentSeq, observed }: StoredRow): LocalRow => ({
   folderId,
   entry,
   localSeq,
+  contentSeq,
   observed,
 });
 
@@ -223,7 +235,13 @@ export async function openFolderDb(name = "butterfly-sync-folders"): Promise<Fol
 
         const entries = tx.objectStore("entries");
         let headSeq = folder.headSeq;
-        for (const row of rows) entries.put(toStored(id, row, ++headSeq));
+        for (const row of rows) {
+          const old = row.sameContent
+            ? ((await req(entries.get([id, row.entry.path]))) as StoredRow | undefined)
+            : undefined;
+          headSeq++;
+          entries.put(toStored(id, row, headSeq, old?.contentSeq ?? headSeq));
+        }
         for (const row of o.pendingDone ?? []) await removePending(tx, row);
         folders.put({
           ...folder,

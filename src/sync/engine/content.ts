@@ -11,6 +11,11 @@ export class MissingChunkError extends Error {
   override name = "MissingChunkError";
 }
 
+/** A scan is needed, but may well change nothing, so the user has to hear of it too. */
+export class StuckError extends Error {
+  override name = "StuckError";
+}
+
 /** Whether the store still holds at this path what the index says; if not, a scan must run first. */
 export function isAsIndexed(row: LocalRow | null, found: StoredItem | null): boolean {
   if (!row || row.entry.deleted) return found === null;
@@ -57,12 +62,17 @@ export async function writeContent(
   return written;
 }
 
-/** The content the index has for a file, read from the store. ChangedError if that is no longer there. */
-export async function* storedContent(store: LocalStore, { path, chunks }: Entry): AsyncGenerator<Uint8Array> {
+/** The content the index has for a file, read from the store. Throws if that is no longer there. */
+export async function* storedContent(store: LocalStore, row: LocalRow): AsyncGenerator<Uint8Array> {
+  const { path, chunks } = row.entry;
   let offset = 0;
   for (const ref of chunks) {
     const data = await store.readRange(path, offset, ref.size);
-    if (!(await verifyChunk(data, ref))) throw new ChangedError(path);
+    if (!(await verifyChunk(data, ref))) {
+      // A scan goes by size and time, so it does not see this change.
+      if (isAsIndexed(row, await store.stat(path))) throw new StuckError(`${path} changed without a new date`);
+      throw new ChangedError(path);
+    }
     offset += ref.size;
     yield data;
   }
@@ -153,13 +163,21 @@ export class ChunkSource {
     }
   }
 
+  /** null if no intact copy is here. Rejects if `ref` has the wrong size for its hash. */
   private async fetch(ref: ChunkRef): Promise<Uint8Array | null> {
+    const checkSize = (size: number) => {
+      if (size !== ref.size) throw new Error("a chunk's size does not match its hash");
+    };
     const cached = await this.d.cache.get(ref.hash);
     if (cached) {
-      if (await verifyChunk(cached, ref)) return cached;
+      if ((await sha256(cached)) === ref.hash) {
+        checkSize(cached.length);
+        return cached;
+      }
       await this.d.cache.delete(ref.hash);
     }
     for (const { path, offset, size } of await this.d.db.findChunk(this.folderId, ref.hash)) {
+      checkSize(size);
       const data = await this.d.store.readRange(path, offset, size).catch(() => null);
       if (data && (await verifyChunk(data, ref))) return data;
       this.stale = true;
