@@ -30,7 +30,6 @@ export interface LocalRow {
   entry: Entry;
   localSeq: number;
   observed: Observed | null;
-  error?: string;
 }
 
 export interface Member {

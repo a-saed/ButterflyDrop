@@ -122,13 +122,20 @@ function openDatabase(name: string): Promise<IDBDatabase> {
 export async function openFolderDb(name = "butterfly-sync-folders"): Promise<FolderDb> {
   const db = await openDatabase(name);
 
-  /** Resolves only once the transaction commits. `body` must await nothing but IndexedDB requests. */
+  /**
+   * Resolves only once the transaction commits. `body` must await nothing but IndexedDB requests.
+   * "durable" is readwrite that is on disk before it commits: peers keep positions in our journal, so a
+   * headSeq, cursor or epoch that went back after a power loss would make them skip entries for good.
+   */
   async function transact<T>(
-    mode: IDBTransactionMode,
+    mode: IDBTransactionMode | "durable",
     stores: readonly StoreName[],
     body: (tx: IDBTransaction) => Promise<T>,
   ): Promise<T> {
-    const tx = db.transaction([...stores], mode);
+    const tx =
+      mode === "durable"
+        ? db.transaction([...stores], "readwrite", { durability: "strict" })
+        : db.transaction([...stores], mode);
     const committed = new Promise<void>((resolve, reject) => {
       tx.oncomplete = () => resolve();
       tx.onabort = () => reject(tx.error ?? new DOMException("transaction aborted", "AbortError"));
@@ -139,12 +146,15 @@ export async function openFolderDb(name = "butterfly-sync-folders"): Promise<Fol
     try {
       result = await body(tx);
     } catch (error) {
+      // Set only if a request failed, and then it is the cause: `error` may be just the AbortError
+      // of a request queued behind it.
+      const cause = tx.error ?? error;
       try {
         tx.abort();
       } catch {
         // A failed request has aborted it already.
       }
-      throw error;
+      throw cause;
     }
     await committed;
     return result;
@@ -159,7 +169,7 @@ export async function openFolderDb(name = "butterfly-sync-folders"): Promise<Fol
     getFolder: async (id) => (await read<FolderRecord | undefined>("folders", (s) => s.get(id))) ?? null,
 
     updateFolder: (id, fn) =>
-      transact("readwrite", ["folders"], async (tx) => {
+      transact("durable", ["folders"], async (tx) => {
         const folders = tx.objectStore("folders");
         const old = (await req(folders.get(id))) as FolderRecord | undefined;
         // Taken before fn runs, which may mutate the record it is given.
@@ -174,7 +184,7 @@ export async function openFolderDb(name = "butterfly-sync-folders"): Promise<Fol
       }),
 
     deleteFolderData: (id) =>
-      transact("readwrite", STORES, async (tx) => {
+      transact("durable", STORES, async (tx) => {
         tx.objectStore("entries").delete(under(id));
         tx.objectStore("pending").delete(under(id));
         tx.objectStore("cursors").delete(under(id));
@@ -206,7 +216,7 @@ export async function openFolderDb(name = "butterfly-sync-folders"): Promise<Fol
       }),
 
     commit: (id, rows, o = {}) =>
-      transact("readwrite", ["folders", "entries", "pending"], async (tx) => {
+      transact("durable", ["folders", "entries", "pending"], async (tx) => {
         const folders = tx.objectStore("folders");
         const folder = (await req(folders.get(id))) as FolderRecord | undefined;
         if (!folder) throw new Error(`unknown folder: ${id}`);
@@ -242,9 +252,10 @@ export async function openFolderDb(name = "butterfly-sync-folders"): Promise<Fol
     },
 
     receive: (id, peerId, epoch, fromSeq, toSeq, incoming) =>
-      transact("readwrite", ["cursors", "pending"], async (tx) => {
+      transact("durable", ["cursors", "pending"], async (tx) => {
         const cursor = await readCursor(tx, id, peerId);
-        if (epoch !== cursor.epoch || fromSeq !== cursor.receivedUpTo + 1 || toSeq < fromSeq) return false;
+        // A missing cursor reads as epoch "".
+        if (!epoch || epoch !== cursor.epoch || fromSeq !== cursor.receivedUpTo + 1 || toSeq < fromSeq) return false;
         writeCursor(tx, id, peerId, { ...cursor, receivedUpTo: toSeq });
         const pending = tx.objectStore("pending");
         for (const entry of incoming) pending.put({ folderId: id, peerId, entry });
@@ -268,7 +279,7 @@ export async function openFolderDb(name = "butterfly-sync-folders"): Promise<Fol
     getCursor: (id, peerId) => transact("readonly", ["cursors"], (tx) => readCursor(tx, id, peerId)),
 
     resetCursor: (id, peerId, epoch) =>
-      transact("readwrite", ["cursors", "pending"], async (tx) => {
+      transact("durable", ["cursors", "pending"], async (tx) => {
         const cursor = await readCursor(tx, id, peerId);
         writeCursor(tx, id, peerId, { ...cursor, epoch, receivedUpTo: 0 });
         tx.objectStore("pending").delete(under(id, peerId));
@@ -297,7 +308,7 @@ export async function openFolderDb(name = "butterfly-sync-folders"): Promise<Fol
     },
 
     pruneTombstones: (id, me, now) =>
-      transact("readwrite", ["folders", "entries", "cursors"], async (tx) => {
+      transact("durable", ["folders", "entries", "cursors"], async (tx) => {
         const folder = (await req(tx.objectStore("folders").get(id))) as FolderRecord | undefined;
         if (!folder) return 0;
         // The position every other active or invited member has acknowledged.

@@ -1,6 +1,6 @@
 import "fake-indexeddb/auto";
 import { nanoid } from "nanoid";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { openFolderDb, type FolderDb } from "./folderDb";
 import type { Entry, FolderRecord, Member, PendingRow } from "./types";
 
@@ -16,6 +16,7 @@ async function open(name: string = nanoid()): Promise<FolderDb> {
 
 afterEach(() => {
   for (const db of opened.splice(0)) db.close();
+  vi.restoreAllMocks();
 });
 
 const entry = (path: string, over: Partial<Entry> = {}): Entry => ({
@@ -213,6 +214,15 @@ describe("receive and pending", () => {
     expect((await db.getCursor(F, "q")).receivedUpTo).toBe(0);
   });
 
+  it("receive refuses an empty epoch, which is what a missing cursor reads as", async () => {
+    const db = await setup();
+
+    expect(await db.receive(F, "p", "", 1, 1, [entry("a")])).toBe(false);
+
+    expect(await db.listPending(F)).toEqual([]);
+    expect((await db.getCursor(F, "p")).receivedUpTo).toBe(0);
+  });
+
   it("receive accepts an empty batch that moves the cursor", async () => {
     const db = await setup();
     await db.resetCursor(F, "p", "r1");
@@ -368,6 +378,56 @@ describe("chunk lookup", () => {
 
     await db.commit(F, [change(tombstone("a", 1))]);
     expect(await db.findChunk(F, "x")).toEqual([]);
+  });
+});
+
+describe("transactions", () => {
+  it("flushes to disk before reporting writes that move seqs, cursors or the epoch", async () => {
+    const db = await setup();
+    await db.resetCursor(F, "p", "r1");
+    await db.receive(F, "p", "r1", 1, 1, [entry("a")]);
+    const [row] = await db.listPending(F);
+    const spy = vi.spyOn(IDBDatabase.prototype, "transaction");
+    const durability = async (write: () => Promise<unknown>) => {
+      spy.mockClear();
+      await write();
+      expect(spy).toHaveBeenCalledTimes(1);
+      return (spy.mock.results[0].value as IDBTransaction).durability;
+    };
+
+    const strict = [
+      () => db.commit(F, [change(entry("a"))]),
+      () => db.receive(F, "p", "r1", 2, 2, []),
+      () => db.resetCursor(F, "p", "r2"),
+      () => db.updateFolder(F, (f) => f!),
+      () => db.pruneTombstones(F, "me", 0),
+      () => db.deleteFolderData(F),
+    ];
+    for (const write of strict) expect(await durability(write)).toBe("strict");
+
+    const relaxed = [
+      () => db.setObserved(F, "a", { size: 1, mtime: 1 }),
+      () => db.setPendingError(row, "x"),
+      () => db.setAck(F, "p", "e1", 1),
+      () => db.dropPending(row),
+    ];
+    for (const write of relaxed) expect(await durability(write)).toBe("default");
+  });
+
+  it("reports why a write failed, not the AbortError that followed", async () => {
+    const db = await setup();
+    await db.resetCursor(F, "p", "r1");
+    await db.receive(F, "p", "r1", 1, 1, [entry("a")]);
+    const pendingDone = await db.listPending(F);
+    // add() on a taken key fails only once the request runs, like a full disk; the read of
+    // pendingDone queued behind it then fails with a bare AbortError.
+    vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (this: IDBObjectStore, value) {
+      return this.add(value);
+    });
+
+    await expect(
+      db.commit(F, [change(entry("b")), change(entry("b"))], { pendingDone }),
+    ).rejects.toMatchObject({ name: "ConstraintError" });
   });
 });
 
