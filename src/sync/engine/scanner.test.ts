@@ -306,6 +306,44 @@ describe("scanFolder", () => {
     expect(await r.head()).toBe(3);
   });
 
+  /** Makes the next listing leave out `paths`, as an enumeration racing a replace can. */
+  const omitOnce = (store: MemoryStore, ...paths: string[]) => {
+    const list = store.list.bind(store);
+    vi.spyOn(store, "list").mockImplementationOnce(async function* () {
+      for await (const item of list()) if (!paths.includes(item.path)) yield item;
+    });
+  };
+
+  it("does not delete a file or dir that one listing missed but stat still finds", async () => {
+    const r = await rig();
+    r.write("d/a", "b");
+    await r.scan();
+    omitOnce(r.store, "d", "d/a", "b");
+    expect(await r.scan()).toEqual({ changed: 0, emptied: false, skipped: [] });
+    for (const path of ["d", "d/a", "b"]) expect((await r.entry(path)).deleted).toBe(false);
+  });
+
+  it("does not delete a path that is back after the settle wait", async () => {
+    const r = await rig();
+    r.write("a");
+    await r.scan();
+    r.store.userDelete("a");
+    const settle = vi.fn(async () => r.write("a"));
+    expect((await r.scan({ settle })).changed).toBe(0);
+    expect(settle).toHaveBeenCalledExactlyOnceWith(1000);
+    expect((await r.entry("a")).deleted).toBe(false);
+  });
+
+  it("keeps and reports a missing path that cannot be stat'ed", async () => {
+    const r = await rig();
+    r.write("a", "b");
+    await r.scan();
+    r.store.userDelete("a");
+    vi.spyOn(r.store, "stat").mockRejectedValue(new Error("no access"));
+    expect(await r.scan()).toEqual({ changed: 0, emptied: false, skipped: ["a"] });
+    expect((await r.entry("a")).deleted).toBe(false);
+  });
+
   it("leaves ignored paths out and reports refused names", async () => {
     const r = await rig();
     r.write("a.part", "node_modules/x", "bad\\name", "ok");

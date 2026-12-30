@@ -126,7 +126,10 @@ export async function scanFolder(folderId: string, d: ScanDeps): Promise<ScanRes
     }
   }
 
-  if (changing.length > 0) await d.settle(SETTLE_MS);
+  const missing = [...rows.values()]
+    .filter((r) => !r.entry.deleted && !listed.has(r.entry.path))
+    .map((r) => r.entry.path);
+  if (changing.length > 0 || missing.length > 0) await d.settle(SETTLE_MS);
 
   const files: RowChange[] = [];
   const touched: { path: string; observed: Observed }[] = [];
@@ -157,11 +160,19 @@ export async function scanFolder(folderId: string, d: ScanDeps): Promise<ScanRes
     }
   }
 
+  // One listing can miss a path that is being replaced, so each absence is confirmed.
+  const gone: string[] = [];
+  for (const path of missing) {
+    try {
+      if (!(await d.store.stat(path))) gone.push(path);
+    } catch {
+      skipped.push(path);
+    }
+  }
+
   const deletedAt = d.now();
   // Reverse order puts children before their parents.
-  const tombstones: RowChange[] = [...rows.values()]
-    .filter((r) => !r.entry.deleted && !listed.has(r.entry.path))
-    .map((r) => r.entry.path)
+  const tombstones: RowChange[] = gone
     .sort()
     .reverse()
     .map((path) => {
