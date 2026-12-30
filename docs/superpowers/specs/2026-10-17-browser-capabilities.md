@@ -123,3 +123,14 @@ Soft: quota huge except best-effort Firefox (10 GiB) → call `persist()` early;
 | Device | Result |
 |---|---|
 | Brave (Chromium 153), Linux x86_64, 10 cores, 2026-10-18 | FSAPI **off by default in Brave** (`showDirectoryPicker` false until `brave://flags/#file-system-access-api` is enabled; then all FSAPI incl. `FileSystemObserver` and `getAsFileSystemHandle` work). `navigator.share` **absent on desktop Linux** (Chromium ships Web Share only on Windows/macOS/ChromeOS). `persist()` → false with no engagement; quota reported **exactly 2 GiB** (2,147,483,648 B) before and after — far below the 60 % rule, cause not identified (low free disk or Brave policy). OPFS: `SyncAccessHandle` in worker **755 MB/s** write, `createWritable` main thread 213 MB/s. DataChannel: `sctp.maxMessageSize` 262,144; 512 KiB and 1 MiB `send()` throw `TypeError`; 16–256 KiB received. **Loopback throughput 18 MB/s** with 64 KiB messages and 4 MiB buffered-amount window (both peers in one tab, so this is not a LAN number; a two-machine measurement is required before tuning). Picker re-read and dropped-folder re-enumeration ran without errors but files were not modified between passes, so staleness behaviour was not exercised. |
+
+## 10. M1 link measurements
+
+Speed is the app's own test (1 MB = 1024 × 1024 bytes).
+
+| Date | Devices | Network | Path | RTT | Speed | Notes |
+|---|---|---|---|---|---|---|
+| 2026-12-30 | Linux Chrome → iPhone Safari | Laptop on the iPhone's hotspot (mobile data) | direct ("over the internet") | – | – | No TURN configured: connected, then stuck on "Connecting…" |
+| 2026-12-30 | Linux Chrome → iPhone Safari | Same | Cloudflare relay | 203 ms | 0.8 MB/s (16 MB, one run) | From the laptop, UDP relay carried no data; TCP and TLS did |
+
+Not measured yet: iPhone → laptop, same Wi‑Fi (the 60 MB/s target), Android, two separate mobile networks.
