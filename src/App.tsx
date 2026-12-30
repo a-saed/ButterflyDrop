@@ -67,6 +67,7 @@ import { useDropzone } from "react-dropzone";
 import { useSoundEffects } from "@/hooks/useSoundEffects";
 import { cn } from "@/lib/utils";
 import { takePairLink } from "@/sync/ui/pairHash";
+import { holdReload } from "@/sync/ui/reloadGuard";
 import { SyncFallback, SyncLoadBoundary } from "@/sync/ui/SyncFallback";
 
 type AppTab = "send" | "sync";
@@ -85,6 +86,16 @@ const initialPairLink =
   typeof window !== "undefined"
     ? takePairLink(window.location, window.history)
     : null;
+
+// While that link exists only in memory, an auto-reload for a new build would lose it.
+let releaseReload = initialPairLink ? holdReload() : null;
+function holdReloadForPairLink() {
+  releaseReload ??= holdReload();
+}
+function releaseReloadForPairLink() {
+  releaseReload?.();
+  releaseReload = null;
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // AppContent
@@ -151,7 +162,10 @@ function AppContent() {
   const [pendingPairLink, setPendingPairLink] = useState<string | null>(
     initialPairLink,
   );
-  const clearPendingPairLink = useCallback(() => setPendingPairLink(null), []);
+  const clearPendingPairLink = useCallback(() => {
+    setPendingPairLink(null);
+    releaseReloadForPairLink();
+  }, []);
 
   // A pairing link opened in this already-open tab arrives as a hash change.
   useEffect(() => {
@@ -162,6 +176,7 @@ function AppContent() {
         new URL(e.oldURL).hash,
       );
       if (!link) return;
+      holdReloadForPairLink();
       setPendingPairLink(link);
       setActiveTab("sync");
     };

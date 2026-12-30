@@ -41,6 +41,7 @@ export function AddDeviceDialog({
   client,
   onClose,
   onPaired,
+  onLinkJoined,
 }: {
   request: AddDeviceRequest;
   open: boolean;
@@ -48,6 +49,8 @@ export function AddDeviceDialog({
   client: SyncClient;
   onClose: () => void;
   onPaired: (deviceId: string) => void;
+  /** `request.link` has been handed to the engine (its pairing is now in progress). */
+  onLinkJoined?: () => void;
 }) {
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
@@ -60,6 +63,7 @@ export function AddDeviceDialog({
           client={client}
           onClose={onClose}
           onPaired={onPaired}
+          onLinkJoined={onLinkJoined}
         />
       </DialogContent>
     </Dialog>
@@ -73,6 +77,7 @@ function AddDeviceBody({
   client,
   onClose,
   onPaired,
+  onLinkJoined,
 }: {
   /** False while the dialog animates closed: start nothing new then. */
   active: boolean;
@@ -81,6 +86,8 @@ function AddDeviceBody({
   client: SyncClient;
   onClose: () => void;
   onPaired: (deviceId: string) => void;
+  /** `request.link` has been handed to the engine (its pairing is now in progress). */
+  onLinkJoined?: () => void;
 }) {
   const [tab, setTab] = useState<AddTab>(request.tab);
   const phase = pairing.phase;
@@ -104,7 +111,8 @@ function AddDeviceBody({
     joined.current = true;
     if (client.getSnapshot().pairing.phase !== "idle") client.resetPairing();
     client.joinLink(request.link);
-  }, [active, request.link, client]);
+    onLinkJoined?.();
+  }, [active, request.link, client, onLinkJoined]);
 
   // Done: let the success moment land, then close.
   const donePeer = pairing.phase === "done" ? pairing.peer.deviceId : null;

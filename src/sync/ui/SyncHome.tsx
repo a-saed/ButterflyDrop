@@ -19,7 +19,8 @@ const CARD_OUT_MS = 180;
 
 /**
  * The Sync tab. `pairLink` is a link taken from the address bar (`#pair=…`); it opens the
- * pairing dialog on the joining flow as soon as the engine is ready, then `onPairLinkTaken`.
+ * pairing dialog on the joining flow as soon as the engine is ready, and calls
+ * `onPairLinkTaken` once the join has started, so remounting the tab never reuses the link.
  */
 export function SyncHome({ pairLink, onPairLinkTaken }: { pairLink?: string | null; onPairLinkTaken?: () => void }) {
   const { snapshot, client } = useSync();
@@ -64,10 +65,6 @@ function ReadyHome({
     setSeenLink(pairLink);
     if (pairLink) setDialog((d) => ({ key: d.key + 1, tab: "scan", link: pairLink, open: true }));
   }
-  // Consumed: clear it upstream so remounting the tab never reuses it.
-  useEffect(() => {
-    if (pairLink) onPairLinkTaken?.();
-  }, [pairLink, onPairLinkTaken]);
   const [sheetId, setSheetId] = useState<string | null>(null);
   const [leaving, setLeaving] = useState<ReadonlySet<string>>(() => new Set());
   const [highlight, setHighlight] = useState<string | null>(null);
@@ -154,6 +151,7 @@ function ReadyHome({
         client={client}
         onClose={closeAdd}
         onPaired={onPaired}
+        onLinkJoined={onPairLinkTaken}
       />
       <DeviceSheet
         device={sheetDevice}
