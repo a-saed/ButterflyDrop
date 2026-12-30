@@ -309,6 +309,46 @@ describe("SyncPeer", () => {
     expect(pa.state).toBe("idle");
   });
 
+  it("keepalive: any data from the other side proves the link is alive", async () => {
+    await connect();
+    const b = pb.channel!;
+    (pb as unknown as { ping(): void }).ping = () => {}; // its PINGs would be swallowed below too
+    const send = b.send.bind(b);
+    // B's PONG is stuck behind its bulk data, but chunks keep arriving.
+    vi.spyOn(b, "send").mockImplementation((d) => void (new Uint8Array(d)[1] === KIND_CHUNK && send(d)));
+    for (let i = 0; i < 12; i++) {
+      await vi.advanceTimersByTimeAsync(5_000);
+      for (const p of encodePieces(KIND_CHUNK, 7, new Uint8Array(10))) b.send(p);
+      await settle();
+    }
+    expect(pa.state).toBe("connected");
+  });
+
+  it("keepalive: a slow link that is still draining our data isn't dropped", async () => {
+    await connect();
+    vi.spyOn(pb.channel!, "send").mockImplementation(() => {});
+    (pb as unknown as { ping(): void }).ping = () => {}; // B is receiving our data, so it has no doubts
+    const ch = pa.channel! as unknown as { bufferedAmount: number };
+    ch.bufferedAmount = 1_000_000;
+    await vi.advanceTimersByTimeAsync(20_000);
+    ch.bufferedAmount = 500_000; // the PING is still queued behind this
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(pa.state).toBe("connected");
+    await vi.advanceTimersByTimeAsync(15_000); // nothing drained this time
+    expect(pa.state).toBe("idle");
+  });
+
+  it("wake() finds a dead link within 5 s and keeps a healthy one", async () => {
+    await connect();
+    pa.wake();
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(pa.state).toBe("connected");
+    vi.spyOn(pb.channel!, "send").mockImplementation(() => {});
+    pa.wake();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(pa.state).toBe("idle");
+  });
+
   it("keepalive keeps a healthy link up", async () => {
     await connect();
     const channel = pa.channel;

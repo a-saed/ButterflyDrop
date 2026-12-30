@@ -51,7 +51,7 @@ export function deviceStatus(d: DeviceView, now: number): string {
     case "connected":
       return d.path ? `Connected · ${PATH_TEXT[d.path]}` : "Connected";
     case "connecting":
-      return "Connecting…";
+      return d.stalled ? "Can't connect yet" : "Connecting…";
     case "offline":
       return d.lastSeenAt === null ? "Not seen yet" : `Last seen ${relativeTime(d.lastSeenAt, now)}`;
   }
@@ -60,7 +60,8 @@ export function deviceStatus(d: DeviceView, now: number): string {
 /** Changes only when what we'd announce changes — not on RTT or last-seen ticks. */
 export function statusKey(d: DeviceView): string {
   const tone = statusTone(d);
-  return tone === "connected" ? `${tone}:${d.path ?? ""}` : tone;
+  if (tone === "connected") return `${tone}:${d.path ?? ""}`;
+  return tone === "connecting" && d.stalled ? "stalled" : tone;
 }
 
 /** For the polite live region. */
@@ -69,10 +70,20 @@ export function announceStatus(d: DeviceView): string {
     case "connected":
       return d.path ? `${d.name} is connected · ${PATH_TEXT[d.path]}` : `${d.name} is connected`;
     case "connecting":
-      return `Connecting to ${d.name}…`;
+      return d.stalled ? `Still can't connect to ${d.name}` : `Connecting to ${d.name}…`;
     case "offline":
       return `${d.name} is offline`;
   }
+}
+
+/** Shown in the device sheet while a device is online but can't be reached. */
+export function stalledHelp(name: string): { title: string; body: string } {
+  return {
+    title: `Can't reach ${name} yet`,
+    body:
+      "Both devices are online, but the network may be blocking the connection. Keep Butterfly Drop open on both — " +
+      "we'll keep trying. Joining the same Wi‑Fi usually helps.",
+  };
 }
 
 export const pairingErrorText: Record<PairingErrorCode, { title: string; body: string }> = {

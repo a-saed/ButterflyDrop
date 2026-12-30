@@ -12,6 +12,9 @@ export const WSS_OPTIONS = {
   maxPayload: 64 * 1024,
 } as const satisfies ServerOptions;
 
+/** A sync socket that answers nothing for one whole round is dropped (so within 30–60 s). */
+export const SYNC_HEARTBEAT_MS = 30_000;
+
 /** The handlers for everything that isn't sync (Drop's session signaling). */
 export interface OtherTraffic {
   onConnection?(ws: WebSocket, clientIp: string | undefined): void;
@@ -40,7 +43,29 @@ function isSyncMessage(m: unknown): m is { type: string } & Record<string, unkno
  * Wire every connection of `wss` to the sync hub: attach on connect, `sync-*` messages to the hub,
  * detach on close. Everything else goes to `other` unchanged.
  */
-export function attachSyncHub(wss: WebSocketServer, hub: SyncHub, other: OtherTraffic): void {
+export function attachSyncHub(
+  wss: WebSocketServer,
+  hub: SyncHub,
+  other: OtherTraffic,
+  opts: { heartbeatMs?: number } = {},
+): void {
+  // Sockets that speak sync → heard from since the last round. A suspended phone's socket can stay
+  // "open" for many minutes; without this the device would look online to the others all that time.
+  // Drop's sockets are left alone.
+  const alive = new Map<WebSocket, boolean>();
+  const heartbeat = setInterval(() => {
+    for (const [ws, heard] of alive) {
+      if (!heard) {
+        ws.terminate(); // its "close" handler does the rest
+        continue;
+      }
+      alive.set(ws, false);
+      ws.ping();
+    }
+  }, opts.heartbeatMs ?? SYNC_HEARTBEAT_MS);
+  heartbeat.unref();
+  wss.on("close", () => clearInterval(heartbeat));
+
   wss.on("connection", (ws: WebSocket, req: IncomingMessage) => {
     const ip = clientIp(req);
     other.onConnection?.(ws, ip);
@@ -53,10 +78,16 @@ export function attachSyncHub(wss: WebSocketServer, hub: SyncHub, other: OtherTr
     };
     hub.attach(hubConn);
 
+    ws.on("pong", () => {
+      if (alive.has(ws)) alive.set(ws, true);
+    });
+
     ws.on("message", (data: Buffer) => {
+      if (alive.has(ws)) alive.set(ws, true);
       try {
         const message: unknown = JSON.parse(data.toString());
         if (isSyncMessage(message)) {
+          alive.set(ws, true);
           // Sync payloads are deliberately not logged.
           void hub.handle(hubConn, message);
           return;
@@ -75,6 +106,7 @@ export function attachSyncHub(wss: WebSocketServer, hub: SyncHub, other: OtherTr
     });
 
     ws.on("close", () => {
+      alive.delete(ws);
       hub.detach(hubConn);
       other.onClose?.(ws, ip);
     });

@@ -138,6 +138,8 @@ export class SyncHub {
       if (!st.deviceId) return this.error(conn, "not-registered");
 
       switch (msg.type) {
+        case "sync-ping": // the client checking that this socket is still alive
+          return this.send(conn, { type: "sync-pong" });
         case "sync-trust":
           return this.trust(st.deviceId, msg);
         case "sync-signal":

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Gauge, Square, Trash2 } from "lucide-react";
+import { Gauge, RotateCw, Square, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Progress } from "@/components/ui/progress";
@@ -13,6 +13,7 @@ import {
   platformDetail,
   speedMBps,
   speedTestPlan,
+  stalledHelp,
   statusTone,
 } from "./copy";
 import { CrossFade, PlatformIcon, StatusDot } from "./parts";
@@ -32,6 +33,7 @@ export function DeviceSheet({
   speed,
   onTestSpeed,
   onCancelSpeed,
+  onRetry,
   onRemove,
 }: {
   device: DeviceView | null;
@@ -41,6 +43,7 @@ export function DeviceSheet({
   speed: SpeedState;
   onTestSpeed: (bytes: number) => void;
   onCancelSpeed: () => void;
+  onRetry: () => void;
   onRemove: () => void;
 }) {
   return (
@@ -54,6 +57,7 @@ export function DeviceSheet({
             speed={speed}
             onTestSpeed={onTestSpeed}
             onCancelSpeed={onCancelSpeed}
+            onRetry={onRetry}
             onRemove={onRemove}
           />
         )}
@@ -68,6 +72,7 @@ function SheetBody({
   speed,
   onTestSpeed,
   onCancelSpeed,
+  onRetry,
   onRemove,
 }: {
   device: DeviceView;
@@ -75,12 +80,14 @@ function SheetBody({
   speed: SpeedState;
   onTestSpeed: (bytes: number) => void;
   onCancelSpeed: () => void;
+  onRetry: () => void;
   onRemove: () => void;
 }) {
   const [confirming, setConfirming] = useState(false);
   const tone = statusTone(device);
   const connected = tone === "connected";
   const plan = speedTestPlan(device.path);
+  const help = stalledHelp(device.name);
   const running = speed.kind === "running";
 
   return (
@@ -107,6 +114,17 @@ function SheetBody({
           )}
         </div>
       </div>
+
+      {tone === "connecting" && device.stalled && (
+        <div className="sync-fade-in mx-4 mb-3 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-4 sm:mx-5">
+          <p className="text-sm font-semibold">{help.title}</p>
+          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{help.body}</p>
+          <Button size="sm" className="mt-3" onClick={onRetry}>
+            <RotateCw aria-hidden />
+            Try now
+          </Button>
+        </div>
+      )}
 
       <div className="mx-4 rounded-2xl border border-border/60 bg-muted/30 p-4 sm:mx-5">
         <div className="flex items-start justify-between gap-3">

@@ -131,6 +131,7 @@ Speed is the app's own test (1 MB = 1024 × 1024 bytes).
 | Date | Devices | Network | Path | RTT | Speed | Notes |
 |---|---|---|---|---|---|---|
 | 2026-12-30 | Linux Chrome → iPhone Safari | Laptop on the iPhone's hotspot (mobile data) | direct ("over the internet") | – | – | No TURN configured: connected, then stuck on "Connecting…" |
-| 2026-12-30 | Linux Chrome → iPhone Safari | Same | Cloudflare relay | 203 ms | 0.8 MB/s (16 MB, one run) | From the laptop, UDP relay carried no data; TCP and TLS did |
+| 2026-12-30 | Linux Chrome → iPhone Safari | Same | Cloudflare relay | 203 ms | 0.8, then 0.2 MB/s (16 MB) | Stayed connected (owner). From the laptop, UDP relay carried no data; TCP and TLS did |
+| 2026-12-30 | iPhone Safari → Linux Chrome | Same | Cloudflare relay | – | 0.3 MB/s (16 MB) | |
 
-Not measured yet: iPhone → laptop, same Wi‑Fi (the 60 MB/s target), Android, two separate mobile networks.
+Not measured yet: same Wi‑Fi (the 60 MB/s target), Android, two separate mobile networks.

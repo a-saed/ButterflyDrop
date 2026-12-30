@@ -9,6 +9,7 @@ import {
 } from "./identity";
 import { PairingSession, type PairingState } from "./pairing";
 import { SyncPeer, type ControlFrame, type LinkState } from "./peer";
+import { isOfferer } from "./peerLogic";
 import type { LinkPath } from "./peerLogic";
 import { SyncSignal, type ServerState, type SocketLike } from "./signal";
 import { onSpeedReply, runSpeedTest, SpeedTestReceiver, type SpeedResult } from "./speedTest";
@@ -26,6 +27,8 @@ export interface DeviceView {
   link: LinkState;
   path: LinkPath | null;
   rttMs: number | null;
+  /** Online for STALL_AFTER_MS without a link: something in between is blocking it. Still retrying. */
+  stalled: boolean;
 }
 
 export interface SyncSnapshot {
@@ -62,6 +65,8 @@ export const DEFAULT_SPEED_TEST_BYTES = 64 * 1024 * 1024;
 export const MAX_NAME_LENGTH = 40;
 /** lastSeenAt is refreshed this often for connected devices, and persisted at most this often. */
 export const LAST_SEEN_PERSIST_MS = 60_000;
+/** An online device we still can't link to after this long is shown as stalled. */
+export const STALL_AFTER_MS = 20_000;
 
 const IDLE: PairingState = { phase: "idle" };
 
@@ -97,6 +102,9 @@ interface Entry {
   wasConnected: boolean;
   lastPersistAt: number;
   persistPending: boolean;
+  /** Runs while the device is online but not linked; `stalled` once it has fired. */
+  stallTimer: ReturnType<typeof setTimeout> | null;
+  stalled: boolean;
   /** Running speed tests; aborted when the link drops, the device is removed or the client stops. */
   speedTests: Set<AbortController>;
 }
@@ -277,6 +285,26 @@ export class SyncClient {
     this.changed();
   }
 
+  /** "Try now" on a device that won't connect. Only one side can start a link; the other asks for it. */
+  retryDevice(deviceId: string): void {
+    const e = this.entries.get(deviceId);
+    if (!e || !this.signal || !this.identity || e.peer.state === "connected") return;
+    this.clearStall(e);
+    if (isOfferer(this.identity.deviceId, deviceId)) {
+      this.signal.wake();
+      e.peer.restart();
+    } else {
+      this.signal.reconnect(); // the server announces us, and the other side starts over
+    }
+    this.changed();
+  }
+
+  /** The app is in front again, or the network came back: check everything now. */
+  wake(): void {
+    this.signal?.wake();
+    for (const e of this.entries.values()) e.peer.wake();
+  }
+
   async renameSelf(name: string): Promise<void> {
     const n = name.trim();
     if (n.length < 1 || n.length > MAX_NAME_LENGTH) {
@@ -347,6 +375,8 @@ export class SyncClient {
       wasConnected: false,
       lastPersistAt: 0,
       persistPending: false,
+      stallTimer: null,
+      stalled: false,
       speedTests: new Set(),
     };
     entry.unsub = peer.onChange(() => this.onPeerChange(entry));
@@ -471,11 +501,33 @@ export class SyncClient {
     e.speedTests.clear();
   }
 
+  /** Start, keep or clear the stall clock of every device to match its current state. */
+  private trackStalls(): void {
+    for (const e of this.entries.values()) {
+      const waiting = this.presence.has(e.device.deviceId) && e.peer.state !== "connected";
+      if (!waiting) this.clearStall(e);
+      else if (!e.stalled) {
+        e.stallTimer ??= setTimeout(() => {
+          e.stallTimer = null;
+          e.stalled = true;
+          this.changed();
+        }, STALL_AFTER_MS);
+      }
+    }
+  }
+
+  private clearStall(e: Entry): void {
+    if (e.stallTimer) clearTimeout(e.stallTimer);
+    e.stallTimer = null;
+    e.stalled = false;
+  }
+
   /** Stop everything for one device (the caller removes it from `entries`). */
   private dropEntry(e: Entry): void {
     e.unsub();
     this.abortSpeedTests(e);
     e.receiver.reset();
+    this.clearStall(e);
     e.peer.close();
   }
 
@@ -501,7 +553,7 @@ export class SyncClient {
       id && this.status === "ready"
         ? { deviceId: id.deviceId, name: id.name, platform: id.platform, fingerprint: this.fingerprint }
         : null;
-    const devices: DeviceView[] = [...this.entries.values()].map(({ device: d, peer }) => ({
+    const devices: DeviceView[] = [...this.entries.values()].map(({ device: d, peer, stalled }) => ({
       deviceId: d.deviceId,
       name: d.name,
       platform: d.platform,
@@ -511,6 +563,7 @@ export class SyncClient {
       link: peer.state,
       path: peer.path,
       rttMs: peer.rttMs,
+      stalled,
     }));
     devices.sort(
       (a, b) =>
@@ -531,6 +584,7 @@ export class SyncClient {
 
   /** Rebuild the snapshot; notify only if something visible changed. */
   private changed(): void {
+    this.trackStalls();
     const next = this.build();
     const prev = this.snap;
     if (

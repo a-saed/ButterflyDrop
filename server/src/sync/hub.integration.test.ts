@@ -10,7 +10,7 @@ vi.mock("@/lib/webrtc/config", () => ({
 
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { WebSocketServer } from "ws";
+import { WebSocket as NodeWebSocket, WebSocketServer } from "ws";
 import { SyncHub } from "./hub.js";
 import { attachSyncHub, WSS_OPTIONS } from "./attach.js";
 // The only server-side file allowed to reach into the client (server/tsconfig excludes tests).
@@ -154,6 +154,32 @@ describe("real ws server", () => {
     expect(b.trusted.map((d) => d.deviceId)).toEqual([a.deviceId]);
     await waitFor(() => a.presence.at(-1)?.includes(b.deviceId) === true && b.presence.at(-1)?.includes(a.deviceId) === true);
     await waitFor(() => hub.stats().invites === 0);
+  });
+
+  it("drops a sync socket that stops answering pings, and only that one", async () => {
+    const http2 = createServer();
+    const wss2 = new WebSocketServer({ server: http2, ...WSS_OPTIONS });
+    attachSyncHub(wss2, hub, { onMessage: () => {} }, { heartbeatMs: 40 });
+    await new Promise<void>((r) => http2.listen(0, "127.0.0.1", r));
+    const url2 = `ws://127.0.0.1:${(http2.address() as AddressInfo).port}`;
+    const open = async (autoPong: boolean, first: object) => {
+      const s = new NodeWebSocket(url2, { autoPong });
+      let closed = false;
+      s.on("close", () => (closed = true));
+      await new Promise<void>((r) => s.on("open", () => r()));
+      s.send(JSON.stringify(first));
+      return { s, closed: () => closed };
+    };
+    const frozen = await open(false, { type: "sync-hello" });
+    const healthy = await open(true, { type: "sync-hello" });
+    const drop = await open(false, { type: "session-join" }); // Drop's sockets keep their own rules
+    await waitFor(() => frozen.closed(), 1000, "frozen socket dropped");
+    await new Promise((r) => setTimeout(r, 120));
+    expect(healthy.closed()).toBe(false);
+    expect(drop.closed()).toBe(false);
+    for (const c of [healthy, drop]) c.s.terminate();
+    await new Promise<void>((r) => wss2.close(() => r()));
+    await new Promise<void>((r) => http2.close(() => r()));
   });
 
   it("closes a socket that sends more than 64 KiB with 1009", async () => {

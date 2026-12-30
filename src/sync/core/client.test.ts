@@ -174,6 +174,39 @@ describe("SyncClient", () => {
     return s;
   };
 
+  it("a link that can't come up is reported as stalled after 20 s; retry (either side) restarts it", async () => {
+    const [a, b] = await orderedPair(side);
+    rtc.net!.failConnections = true;
+    await pair(a, b);
+    await advance(18_000);
+    expect(view(a, b)).toMatchObject({ online: true, stalled: false });
+    await advance(4_000);
+    expect(view(a, b)!.stalled).toBe(true);
+    expect(view(b, a)!.stalled).toBe(true);
+    a.client.retryDevice(snap(b).self!.deviceId);
+    expect(view(a, b)!.stalled).toBe(false); // back to "Connecting…"
+    await advance(22_000);
+    expect(view(a, b)!.stalled).toBe(true);
+    rtc.net!.failConnections = false;
+    b.client.retryDevice(snap(a).self!.deviceId); // the answerer can't offer, but can ask
+    await settle(() => linked(a, b));
+    expect(view(a, b)!.stalled).toBe(false);
+    await advance(25_000);
+    expect(view(a, b)!.stalled).toBe(false);
+  });
+
+  it("wake() recovers a phone whose server connection and link both died silently", async () => {
+    const [a, b] = await orderedPair(side);
+    await pair(a, b);
+    await settle(() => linked(a, b));
+    for (const s of b.sockets.sockets) s.send = () => {};
+    const pc = [...rtc.net!.pcs].reverse().find((p) => p.channelPair && p.connectionState !== "closed")!;
+    for (const e of pc.channelPair!) e.send = () => {};
+    b.client.wake();
+    a.client.wake();
+    await advanceUntil(() => linked(a, b), 15_000);
+  });
+
   it("pairs then connects", async () => {
     const a = side();
     const b = side();

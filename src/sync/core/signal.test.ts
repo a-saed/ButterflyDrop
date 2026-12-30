@@ -1,8 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { SyncHub } from "../../../server/src/sync/hub";
 import { createIdentity, type Identity, type Platform } from "./identity";
 import { createMemorySyncDb, type TrustedDevice } from "./db";
-import { SyncSignal, type ServerState } from "./signal";
+import { HEARTBEAT_MS, HEARTBEAT_TIMEOUT_MS, SyncSignal, WAKE_TIMEOUT_MS, type ServerState } from "./signal";
 import { hubSocketFactory } from "../testing/fakeSocket";
 
 const platform: Platform = { os: "linux", browser: "chrome", form: "desktop" };
@@ -133,6 +133,81 @@ describe("SyncSignal", () => {
     await new Promise((r) => setTimeout(r, 30));
     expect(a.factory.sockets).toHaveLength(1);
     expect(a.states.at(-1)).toBe("offline");
+  });
+});
+
+describe("SyncSignal heartbeat", () => {
+  const settle = async (cond: () => boolean) => {
+    const end = performance.now() + 2000;
+    while (!cond()) {
+      if (performance.now() > end) throw new Error("settle timed out");
+      await vi.advanceTimersByTimeAsync(0);
+      await new Promise<void>((r) => realImmediate(r));
+    }
+  };
+  const realImmediate = setImmediate;
+  /** The network under the socket is gone, but no close event ever fires. */
+  const goSilent = (s: { send(d: string): void }) => (s.send = () => {});
+
+  async function online() {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const hub = new SyncHub();
+    const a = make(hub, await createIdentity("A", platform));
+    a.signal.start();
+    await settle(() => a.states.includes("online"));
+    return a;
+  }
+  afterEach(() => vi.useRealTimers());
+
+  it("replaces a socket that silently died", async () => {
+    const a = await online();
+    goSilent(a.factory.sockets[0]);
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_MS + HEARTBEAT_TIMEOUT_MS + 5);
+    await settle(() => a.states.at(-1) === "online" && a.factory.sockets.length === 2);
+    expect(a.states).toEqual(["connecting", "online", "offline", "connecting", "online"]);
+    a.signal.stop();
+  });
+
+  it("keeps a healthy socket", async () => {
+    const a = await online();
+    await vi.advanceTimersByTimeAsync(10 * HEARTBEAT_MS);
+    expect(a.factory.sockets).toHaveLength(1);
+    a.signal.stop();
+  });
+
+  it("wake() checks the socket at once and replaces a dead one quickly", async () => {
+    const a = await online();
+    goSilent(a.factory.sockets[0]);
+    a.signal.wake();
+    await vi.advanceTimersByTimeAsync(WAKE_TIMEOUT_MS + 5);
+    await settle(() => a.states.at(-1) === "online" && a.factory.sockets.length === 2);
+    a.signal.stop();
+  });
+
+  it("wake() leaves a healthy socket alone and skips a pending backoff", async () => {
+    const a = await online();
+    a.signal.wake();
+    await vi.advanceTimersByTimeAsync(WAKE_TIMEOUT_MS + 5);
+    expect(a.factory.sockets).toHaveLength(1);
+    a.factory.drop();
+    expect(a.states.at(-1)).toBe("offline");
+    a.signal.wake();
+    expect(a.states.at(-1)).toBe("connecting");
+    await settle(() => a.states.at(-1) === "online");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(a.factory.sockets).toHaveLength(2); // the cancelled backoff didn't open a third
+    a.signal.stop();
+  });
+
+  it("reconnect() registers again right away; after stop() nothing runs", async () => {
+    const a = await online();
+    a.signal.reconnect();
+    await settle(() => a.states.at(-1) === "online" && a.factory.sockets.length === 2);
+    a.signal.stop();
+    a.signal.wake();
+    a.signal.reconnect();
+    await vi.advanceTimersByTimeAsync(10 * HEARTBEAT_MS);
+    expect(a.factory.sockets).toHaveLength(2);
   });
 });
 

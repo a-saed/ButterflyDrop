@@ -28,6 +28,8 @@ export type ControlFrame = { t: string } & Record<string, unknown>;
 
 export const PING_INTERVAL_MS = 20_000;
 export const PONG_TIMEOUT_MS = 15_000;
+/** PONG timeout when the app comes back to the foreground: someone is waiting. */
+export const WAKE_PONG_TIMEOUT_MS = 5_000;
 export const STATS_INTERVAL_MS = 10_000;
 /** An attempt that hasn't opened its DataChannel by then is abandoned (and retried by the offerer). */
 export const CONNECT_TIMEOUT_MS = 30_000;
@@ -111,6 +113,8 @@ export class SyncPeer {
   private retryTimer: Timer | null = null;
   private connectTimer: Timer | null = null;
   private pongTimer: Timer | null = null;
+  /** Removes awaitPong's listener; tied to `pongTimer`. */
+  private stopDrainWatch: (() => void) | null = null;
   /** Re-checks an answered attempt spared by `remoteUp` once its grace ends. */
   private graceTimer: Timer | null = null;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
@@ -198,6 +202,28 @@ export class SyncPeer {
     this.lastFailureAt = null;
     if (c) this.teardown(c, false);
     this.connect();
+  }
+
+  /** The user asked to try again: (offerer only) start over now, whatever is in progress. */
+  restart(): void {
+    if (this.closed || !this.offerer || !this.online || this._state === "connected") return;
+    this.clearRetry();
+    this.attempt = 0;
+    this.lastFailureAt = null;
+    if (this.conn) this.teardown(this.conn, false);
+    this.connect();
+  }
+
+  /** The app is in front again: check an open link now, and don't sit out a backoff. */
+  wake(): void {
+    if (this.closed) return;
+    const c = this.conn;
+    if (c && this._state === "connected") {
+      this.clearTimer("pongTimer");
+      this.ping(c, WAKE_PONG_TIMEOUT_MS);
+    } else if (!c && this.retryTimer) {
+      this.restart();
+    }
   }
 
   /** Feed a `sync-signal` payload from this peer. Verification is serialized so ICE never overtakes its offer. */
@@ -474,6 +500,8 @@ export class SyncPeer {
 
   private onMessage(c: Conn, data: unknown): void {
     if (this.conn !== c) return;
+    // Any data proves the link is alive; a PONG can be stuck behind the other side's bulk data.
+    this.clearTimer("pongTimer");
     if (!(data instanceof ArrayBuffer)) {
       this.teardown(c); // we never send strings: malformed peer data
       return;
@@ -509,7 +537,6 @@ export class SyncPeer {
         }
         return;
       case "PONG":
-        this.clearTimer("pongTimer");
         if (typeof frame.at === "number") this.pingRttMs = Math.max(0, Date.now() - frame.at);
         return;
       case "BYE":
@@ -532,18 +559,36 @@ export class SyncPeer {
     this.teardown(c, false);
   }
 
-  private ping(c: Conn): void {
+  private ping(c: Conn, timeoutMs = PONG_TIMEOUT_MS): void {
     if (this.conn !== c || this.pongTimer) return;
+    const queued = c.dc?.bufferedAmount ?? 0; // without the PING itself, which even a dead link swallows
     try {
       this.sendFrame(c, { t: "PING", at: Date.now() });
     } catch {
       this.teardown(c);
       return;
     }
+    this.awaitPong(c, timeoutMs, queued);
+  }
+
+  /**
+   * On a slow link our PING waits behind up to 1 MiB of queued data, so a silent link that is still
+   * draining that queue gets another round instead of being dropped mid-transfer.
+   */
+  private awaitPong(c: Conn, timeoutMs: number, queued: number): void {
+    let drained = false;
+    const onLow = () => void (drained = true);
+    c.dc?.addEventListener("bufferedamountlow", onLow);
+    const stop = () => c.dc?.removeEventListener("bufferedamountlow", onLow);
+    this.stopDrainWatch?.();
+    this.stopDrainWatch = stop;
     this.pongTimer = setTimeout(() => {
-      this.pongTimer = null;
-      this.teardown(c);
-    }, PONG_TIMEOUT_MS);
+      this.clearTimer("pongTimer");
+      const left = c.dc?.bufferedAmount ?? 0;
+      // With nothing queued before it, the PING's own departure is all that could have drained.
+      if (queued > 0 && (drained || left < queued)) this.awaitPong(c, timeoutMs, left);
+      else this.teardown(c);
+    }, timeoutMs);
   }
 
   private async readStats(c: Conn): Promise<void> {
@@ -605,6 +650,9 @@ export class SyncPeer {
     const t = this[k];
     if (t) clearTimeout(t);
     this[k] = null;
+    if (k !== "pongTimer") return;
+    this.stopDrainWatch?.();
+    this.stopDrainWatch = null;
   }
 
   private clearLinkTimers(): void {

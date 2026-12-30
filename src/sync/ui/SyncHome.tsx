@@ -161,6 +161,7 @@ function ReadyHome({
         speed={sheetDevice ? speed.get(sheetDevice.deviceId) : { kind: "idle" }}
         onTestSpeed={(bytes) => sheetDevice && speed.run(sheetDevice.deviceId, bytes)}
         onCancelSpeed={() => sheetDevice && speed.cancel(sheetDevice.deviceId)}
+        onRetry={() => sheetDevice && client.retryDevice(sheetDevice.deviceId)}
         onRemove={() => sheetDevice && remove(sheetDevice)}
       />
     </Shell>

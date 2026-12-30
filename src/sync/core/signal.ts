@@ -37,6 +37,12 @@ export interface SyncSignalOptions {
   registerTimeoutMs?: number;
 }
 
+/** How often an online socket is checked, and how long it may take to answer. */
+export const HEARTBEAT_MS = 25_000;
+export const HEARTBEAT_TIMEOUT_MS = 15_000;
+/** The same check when the app comes back to the foreground: someone is waiting. */
+export const WAKE_TIMEOUT_MS = 5_000;
+
 type Listener = (v: never) => void;
 type Msg = { type: string } & Record<string, unknown>;
 
@@ -47,6 +53,9 @@ export class SyncSignal {
   private sock: SocketLike | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private regTimer: ReturnType<typeof setTimeout> | null = null;
+  private beatTimer: ReturnType<typeof setInterval> | null = null;
+  /** Running while a `sync-ping` is unanswered. Any message from the server clears it. */
+  private pongTimer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
   private attempt = 0;
   private current: ServerState = "offline";
@@ -84,6 +93,7 @@ export class SyncSignal {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     this.clearRegTimer();
+    this.stopHeartbeat();
     const s = this.sock;
     this.sock = null;
     if (s) {
@@ -91,6 +101,28 @@ export class SyncSignal {
       s.close();
     }
     this.setState("offline");
+  }
+
+  /**
+   * The app is in front again, or the network came back. A phone's socket may have died without
+   * a close event, and timers were frozen: check it now, or reconnect without the backoff.
+   */
+  wake(): void {
+    if (!this.running) return;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.attempt = 0;
+      this.connect();
+    } else if (this.sock && this.current === "online") {
+      this.check(this.sock, WAKE_TIMEOUT_MS);
+    }
+  }
+
+  /** Drop the socket and register again now. The server then tells our devices we're back. */
+  reconnect(): void {
+    if (!this.running) return;
+    if (this.sock) this.fail(this.sock);
+    this.wake();
   }
 
   updateTrust(): void {
@@ -137,6 +169,31 @@ export class SyncSignal {
     this.sock.send(JSON.stringify(msg));
   }
 
+  private startHeartbeat(s: SocketLike): void {
+    this.stopHeartbeat();
+    this.beatTimer = setInterval(() => {
+      if (!this.pongTimer) this.check(s, HEARTBEAT_TIMEOUT_MS);
+    }, HEARTBEAT_MS);
+  }
+
+  /** Ask the server for a sign of life; without one in `timeoutMs` the socket is dead. */
+  private check(s: SocketLike, timeoutMs: number): void {
+    this.clearPongTimer();
+    this.pongTimer = setTimeout(() => this.fail(s), timeoutMs);
+    this.sendOnline({ type: "sync-ping" });
+  }
+
+  private clearPongTimer(): void {
+    if (this.pongTimer) clearTimeout(this.pongTimer);
+    this.pongTimer = null;
+  }
+
+  private stopHeartbeat(): void {
+    this.clearPongTimer();
+    if (this.beatTimer) clearInterval(this.beatTimer);
+    this.beatTimer = null;
+  }
+
   private clearRegTimer(): void {
     if (this.regTimer) clearTimeout(this.regTimer);
     this.regTimer = null;
@@ -155,6 +212,7 @@ export class SyncSignal {
     };
     s.onmessage = (e) => {
       if (this.sock !== s) return;
+      this.clearPongTimer();
       let msg: Msg;
       try {
         msg = JSON.parse(e.data);
@@ -166,6 +224,7 @@ export class SyncSignal {
     s.onclose = () => {
       if (this.sock !== s) return;
       this.clearRegTimer();
+      this.stopHeartbeat();
       this.sock = null;
       this.setState("offline");
       if (!this.running) return;
@@ -219,6 +278,7 @@ export class SyncSignal {
       case "sync-registered":
         this.clearRegTimer();
         this.attempt = 0;
+        this.startHeartbeat(s);
         this.setState("online");
         return;
       case "sync-error":

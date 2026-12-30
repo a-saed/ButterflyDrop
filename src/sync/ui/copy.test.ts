@@ -38,6 +38,7 @@ function device(over: Partial<DeviceView> = {}): DeviceView {
     link: "idle",
     path: null,
     rttMs: null,
+    stalled: false,
     ...over,
   };
 }
@@ -102,6 +103,20 @@ describe("deviceStatus", () => {
       device({ lastSeenAt: NOW - HOUR }),
     ].map((d) => deviceStatus(d, NOW));
     for (const s of all) expect(s).not.toMatch(/\b(seq|vv|SDP|ICE|DTLS|TURN|key)\b/i);
+  });
+});
+
+describe("a stalled device", () => {
+  const d = device({ online: true, link: "connecting", stalled: true });
+  it("says it can't connect instead of Connecting… forever", () => {
+    expect(deviceStatus(d, NOW)).toBe("Can't connect yet");
+    expect(announceStatus(d)).toBe("Still can't connect to Pixel 8");
+    expect(statusKey(d)).not.toBe(statusKey({ ...d, stalled: false }));
+    expect(statusTone(d)).toBe("connecting");
+  });
+  it("offline and connected win over stalled", () => {
+    expect(deviceStatus({ ...d, link: "connected" }, NOW)).toBe("Connected");
+    expect(deviceStatus({ ...d, link: "idle", online: false }, NOW)).toBe("Not seen yet");
   });
 });
 

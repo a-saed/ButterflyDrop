@@ -29,6 +29,14 @@ export function getSyncClient(): SyncClient {
     // A bfcache'd page may come back; keep the engine for it. Otherwise the page is unloading.
     if (!e.persisted) c.stop();
   });
+  // Phones freeze background pages and can cut their connections without telling them.
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") c.wake();
+  });
+  window.addEventListener("pageshow", (e) => {
+    if (e.persisted) c.wake();
+  });
+  window.addEventListener("online", () => c.wake());
   if (import.meta.hot) {
     // Dev only: a hot-replaced module would otherwise leave a second engine holding the lock.
     import.meta.hot.dispose(() => {
