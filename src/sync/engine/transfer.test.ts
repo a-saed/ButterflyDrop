@@ -10,7 +10,7 @@ import { openFolderDb, type FolderDb } from "./folderDb";
 import { decodeControl, encodeControl, encodePieces, KIND_CHUNK, MAX_MESSAGE, MAX_PAYLOAD, Reassembler } from "./frames";
 import { hashFile, sha256 } from "./hasher";
 import { parseFrame, type EngineFrame } from "./protocol";
-import { Downloader, Uploader, type PeerLink } from "./transfer";
+import { Downloader, FAILURE_MEMORY_MS, Uploader, type ChunkFailure, type PeerLink } from "./transfer";
 import type { ChunkRef, Hash } from "./types";
 
 const KiB = 1024;
@@ -89,7 +89,7 @@ function countListeners(ch: Channel): () => number {
 
 function loneDownloader(cache = new MemoryChunkCache()) {
   const sent: EngineFrame[] = [];
-  const events = { chunks: 0, failed: [] as [string, Hash][], stuck: 0 };
+  const events = { chunks: 0, failed: [] as [string, Hash, ChunkFailure][], stuck: 0 };
   const channel = {
     readyState: "open",
     bufferedAmount: 0,
@@ -105,7 +105,7 @@ function loneDownloader(cache = new MemoryChunkCache()) {
     cache,
     now: () => Date.now(),
     onChunk: () => void events.chunks++,
-    onFailed: (folderId, hash) => void events.failed.push([folderId, hash]),
+    onFailed: (...failure) => void events.failed.push(failure),
     onStuck: () => void events.stuck++,
   });
   const requests = () => sent.filter((f): f is ChunkReq => f.t === "CHUNK_REQ");
@@ -178,7 +178,7 @@ describe("Downloader", () => {
     expect(d.requests().map((r) => r.requestId)).toEqual([1, 2]);
     d.down.onData(2, data.subarray(1));
     await idle();
-    expect(d.events).toEqual({ chunks: 0, failed: [[F, ref.hash]], stuck: 0 });
+    expect(d.events).toEqual({ chunks: 0, failed: [[F, ref.hash, "corrupt"]], stuck: 0 });
     expect(d.cache.size).toBe(0);
 
     d.down.want(F, [ref]);
@@ -208,7 +208,7 @@ describe("Downloader", () => {
     expect(d.requests()).toHaveLength(1);
     d.down.onError(1);
     await idle();
-    expect(d.events.failed).toEqual([[F, ref.hash], [G, ref.hash]]);
+    expect(d.events.failed).toEqual([[F, ref.hash, "unavailable"], [G, ref.hash, "unavailable"]]);
     expect(d.requests()).toHaveLength(1);
   });
 
@@ -237,7 +237,7 @@ describe("Downloader", () => {
     await idle();
     d.down.onError(1);
     await idle();
-    expect(d.events.failed).toEqual([[F, ref.hash]]);
+    expect(d.events.failed).toEqual([[F, ref.hash, "unavailable"]]);
     expect(d.requests()[1]).toMatchObject({ folderId: G, size: 100 });
     d.down.onData(2, data);
     await idle();
@@ -324,7 +324,7 @@ describe("Downloader", () => {
     expect(d.events.chunks).toBe(1);
   });
 
-  it("a full disk fails the chunk and the rest goes on", async () => {
+  it("a chunk that can't be saved fails, and one already requested is still kept", async () => {
     const parts = [noise(10, 1), noise(10, 2)];
     const refs = await Promise.all(parts.map(refOf));
     const d = loneDownloader();
@@ -335,7 +335,71 @@ describe("Downloader", () => {
     await idle();
     d.down.onData(2, parts[1]);
     await idle();
-    expect(d.events).toEqual({ chunks: 1, failed: [[F, refs[0].hash]], stuck: 0 });
+    expect(d.events).toEqual({ chunks: 1, failed: [[F, refs[0].hash, "storage"]], stuck: 0 });
+  });
+
+  it("after a failed save nothing new is requested until want is called", async () => {
+    const parts = Array.from({ length: 12 }, (_, i) => noise(100, i + 1));
+    const refs = await Promise.all(parts.map(refOf));
+    const d = loneDownloader();
+    vi.spyOn(d.cache, "put").mockRejectedValueOnce(new DOMException("full", "QuotaExceededError"));
+    d.down.want(F, refs);
+    await idle();
+    d.down.onData(1, parts[0]);
+    await idle();
+    for (let i = 1; i < 8; i++) d.down.onData(i + 1, parts[i]);
+    await idle();
+    expect(d.events).toEqual({ chunks: 7, failed: [[F, refs[0].hash, "storage"]], stuck: 0 });
+    expect(d.requests()).toHaveLength(8);
+    expect(d.down.stats.outstanding).toBe(0);
+
+    d.down.want(F, [refs[0], ...refs.slice(8)]);
+    await idle();
+    expect(d.requests().slice(8).map((r) => r.hash)).toEqual(refs.slice(8).map((r) => r.hash));
+    d.down.close();
+  });
+
+  it("a save that fails during the cache check stops that request too", async () => {
+    const parts = [noise(10, 1), noise(10, 2)];
+    const refs = await Promise.all(parts.map(refOf));
+    const d = loneDownloader();
+    d.down.want(F, [refs[0]]);
+    await idle();
+    let checked: (has: boolean) => void = () => {};
+    vi.spyOn(d.cache, "has").mockReturnValueOnce(new Promise((r) => (checked = r)));
+    vi.spyOn(d.cache, "put").mockRejectedValueOnce(new Error("full"));
+    d.down.want(F, refs);
+    d.down.onData(1, parts[0]);
+    await idle();
+    checked(false);
+    await idle();
+    expect(d.requests()).toHaveLength(1);
+    expect(d.events.failed).toEqual([[F, refs[0].hash, "storage"]]);
+  });
+
+  it("a failed chunk is requested again only when wanted 60 s later", async () => {
+    const ref = await refOf(noise(100, 1));
+    const d = loneDownloader();
+    d.down.want(F, [ref]);
+    await idle();
+    d.down.onError(1);
+    await vi.advanceTimersByTimeAsync(FAILURE_MEMORY_MS - 1);
+    d.down.want(F, [ref]);
+    await idle();
+    expect(d.requests()).toHaveLength(1);
+    expect(d.events.failed).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(d.requests()).toHaveLength(1);
+    d.down.want(F, [ref]);
+    await idle();
+    expect(d.requests()).toHaveLength(2);
+    d.down.onError(2);
+    d.down.want(F, [ref]);
+    await idle();
+    expect(d.requests()).toHaveLength(2);
+    expect(d.events.failed).toHaveLength(2);
   });
 
   it("a chunk being saved is not cancelled, and nothing is reported if close comes first", async () => {

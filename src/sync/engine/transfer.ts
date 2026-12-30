@@ -9,6 +9,8 @@ import type { ChunkRef, DeviceId, Hash } from "./types";
 const MAX_REQUESTS = 8;
 const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
 const STUCK_MS = 60_000;
+/** How long a failed chunk is not requested again, however often it is wanted. */
+export const FAILURE_MEMORY_MS = 60_000;
 const MAX_QUEUED = 64;
 const HIGH_WATER = 1024 * 1024;
 const LOW_WATER = 256 * 1024;
@@ -18,6 +20,9 @@ export interface PeerLink {
   channel: Channel;
   send(f: EngineFrame): void;
 }
+
+/** The peer can't supply the chunk, sent it damaged twice, or it could not be saved here. */
+export type ChunkFailure = "unavailable" | "corrupt" | "storage";
 
 type ChunkReq = Extract<EngineFrame, { t: "CHUNK_REQ" }>;
 
@@ -52,8 +57,8 @@ interface DownloaderOptions {
   now: () => number;
   /** A chunk was saved in the cache. */
   onChunk: () => void;
-  /** This peer won't be asked for the chunk again for this folder. */
-  onFailed: (folderId: string, hash: Hash) => void;
+  /** `want` skips the chunk for this folder for FAILURE_MEMORY_MS. */
+  onFailed: (folderId: string, hash: Hash, reason: ChunkFailure) => void;
   onStuck: () => void;
 }
 
@@ -61,12 +66,15 @@ interface DownloaderOptions {
 export class Downloader {
   private readonly o: DownloaderOptions;
   private readonly wishes = new Map<string, Map<Hash, ChunkRef>>();
-  private readonly failed = new Map<string, Set<Hash>>();
+  /** When each chunk failed. */
+  private readonly failed = new Map<string, Map<Hash, number>>();
   /** Chunks that arrived damaged once. */
   private readonly suspect = new Set<Hash>();
   private readonly active = new Map<number, Request>();
   private nextId = 1;
   private filling = false;
+  /** Saving failed, probably for lack of space: request nothing until `want` is called. */
+  private storageFailed = false;
   private closed = false;
   private progressAt = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -84,9 +92,9 @@ export class Downloader {
 
   want(folderId: string, chunks: ChunkRef[]): void {
     if (this.closed) return;
-    const failed = this.failed.get(folderId);
+    this.storageFailed = false;
     const wishes = new Map<Hash, ChunkRef>();
-    for (const ref of chunks) if (!failed?.has(ref.hash)) wishes.set(ref.hash, ref);
+    for (const ref of chunks) if (!this.failedLately(folderId, ref.hash)) wishes.set(ref.hash, ref);
     if (wishes.size) this.wishes.set(folderId, wishes);
     else this.wishes.delete(folderId);
 
@@ -115,7 +123,7 @@ export class Downloader {
 
   onError(requestId: number): void {
     const request = this.active.get(requestId);
-    if (request && !request.answered) this.fail(requestId, request);
+    if (request && !request.answered) this.fail(requestId, request, "unavailable");
   }
 
   close(): void {
@@ -123,6 +131,11 @@ export class Downloader {
     this.wishes.clear();
     this.active.clear();
     this.watch();
+  }
+
+  private failedLately(folderId: string, hash: Hash): boolean {
+    const at = this.failed.get(folderId)?.get(hash);
+    return at !== undefined && this.o.now() - at < FAILURE_MEMORY_MS;
   }
 
   private isWanted(hash: Hash): boolean {
@@ -139,13 +152,15 @@ export class Downloader {
       this.release(requestId);
       return;
     }
-    if (!intact) return this.fail(requestId, request);
+    if (!intact) return this.fail(requestId, request, "corrupt");
 
     if (this.isWanted(ref.hash)) {
       try {
         await this.o.cache.put(ref.hash, data);
       } catch {
-        if (!this.closed) this.fail(requestId, request);
+        if (this.closed) return;
+        this.storageFailed = true;
+        this.fail(requestId, request, "storage");
         return;
       }
       if (this.closed) return;
@@ -155,7 +170,7 @@ export class Downloader {
     this.release(requestId);
   }
 
-  private fail(requestId: number, { folderId, ref }: Request): void {
+  private fail(requestId: number, { folderId, ref }: Request, reason: ChunkFailure): void {
     // First, as onFailed may call want, which would cancel it.
     this.active.delete(requestId);
     this.suspect.delete(ref.hash);
@@ -165,10 +180,10 @@ export class Downloader {
       : [];
     for (const id of told) {
       this.wishes.get(id)?.delete(ref.hash);
-      const failed = this.failed.get(id) ?? new Set();
-      this.failed.set(id, failed.add(ref.hash));
+      const failed = this.failed.get(id) ?? new Map<Hash, number>();
+      this.failed.set(id, failed.set(ref.hash, this.o.now()));
     }
-    for (const id of told) if (!this.closed) this.o.onFailed(id, ref.hash);
+    for (const id of told) if (!this.closed) this.o.onFailed(id, ref.hash, reason);
     this.release(requestId);
   }
 
@@ -186,7 +201,7 @@ export class Downloader {
   /** The next chunk to request, or null if there is none or no room for it. */
   private next(): { folderId: string; ref: ChunkRef } | null {
     const { outstanding, bytes } = this.stats;
-    if (outstanding >= MAX_REQUESTS) return null;
+    if (this.storageFailed || outstanding >= MAX_REQUESTS) return null;
     const busy = new Set([...this.active.values()].map((r) => r.ref.hash));
     for (const [folderId, wishes] of this.wishes) {
       for (const ref of wishes.values()) {
@@ -206,8 +221,8 @@ export class Downloader {
         this.forget(ref.hash);
         continue;
       }
-      // The list was replaced meanwhile.
-      if (this.wishes.get(folderId)?.get(ref.hash) !== ref) continue;
+      // The list was replaced, or saving another chunk failed, meanwhile.
+      if (this.storageFailed || this.wishes.get(folderId)?.get(ref.hash) !== ref) continue;
       if (!this.request(folderId, ref)) break;
     }
     this.filling = false;
