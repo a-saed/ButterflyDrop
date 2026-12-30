@@ -1,0 +1,400 @@
+import "fake-indexeddb/auto";
+import { nanoid } from "nanoid";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { MemoryStore } from "../testing/memoryStore";
+import { openFolderDb, type FolderDb } from "./folderDb";
+import { scanFolder, type ScanDeps } from "./scanner";
+import type { Entry, LocalRow } from "./types";
+import { compareVv } from "./versions";
+
+const F = "folder-1";
+const DAY = 24 * 60 * 60 * 1000;
+const opened: FolderDb[] = [];
+
+afterEach(() => {
+  for (const db of opened.splice(0)) db.close();
+  vi.restoreAllMocks();
+});
+
+async function rig() {
+  const db = await openFolderDb(nanoid());
+  opened.push(db);
+  await db.updateFolder(F, () => ({
+    folderId: F,
+    name: "Photos",
+    nameUpdatedAt: 1,
+    nameUpdatedBy: "me",
+    createdBy: "me",
+    createdAt: 1,
+    members: [],
+    epoch: "e1",
+    headSeq: 0,
+    lastStamp: 0,
+    scannedSeq: 0,
+    status: "active",
+  }));
+  const clock = { now: 1_000_000 };
+  const store = new MemoryStore(() => clock.now);
+  const deps: ScanDeps = { db, store, me: "me", now: () => clock.now, settle: async () => {} };
+  const scan = (over: Partial<ScanDeps> = {}) => scanFolder(F, { ...deps, ...over });
+  const row = async (path: string): Promise<LocalRow> => (await db.getRow(F, path))!;
+  const entry = async (path: string): Promise<Entry> => (await row(path)).entry;
+  const journal = async () => (await db.journal(F, 0, 100_000)).map((r) => r.entry);
+  const head = async () => (await db.getFolder(F))!.headSeq;
+  const scannedSeq = async () => (await db.getFolder(F))!.scannedSeq;
+  /** What the applier does: writes the file, then journals it under a peer's version. */
+  const apply = async (path: string) => {
+    const observed = await store.write(path, (async function* () { yield new TextEncoder().encode(path); })());
+    const incoming: Entry = {
+      path,
+      kind: "file",
+      size: observed.size,
+      mtime: 5,
+      hash: `peer-${path}`,
+      chunks: [],
+      vv: { peer: 5 },
+      modifiedBy: "peer",
+      deleted: false,
+    };
+    await db.commit(F, [{ entry: incoming, observed }]);
+  };
+  const write = (...paths: string[]) => paths.forEach((p) => store.userWrite(p, `content of ${p}`));
+  const wipe = () => {
+    for (const path of [...store.files().keys()]) if (store.files().has(path)) store.userDelete(path);
+  };
+  return { db, store, clock, scan, row, entry, journal, head, scannedSeq, apply, write, wipe };
+}
+
+describe("scanFolder", () => {
+  it("first scan journals dirs before the files in them", async () => {
+    const r = await rig();
+    r.write("b/c/x.txt", "a.txt");
+    expect(await r.scan()).toEqual({ changed: 4, emptied: false, skipped: [] });
+    const journal = await r.journal();
+    expect(journal.map((e) => e.path)).toEqual(["b", "b/c", "a.txt", "b/c/x.txt"]);
+    expect(journal[0]).toMatchObject({ kind: "dir", size: 0, hash: null, chunks: [], modifiedBy: "me" });
+    expect(journal[3]).toMatchObject({ kind: "file", size: 20, mtime: 1_000_000, deleted: false });
+    expect(journal[3].chunks).toHaveLength(1);
+    expect(await r.scannedSeq()).toBe(4);
+  });
+
+  it("an untouched folder is not read again", async () => {
+    const r = await rig();
+    r.write("a", "d/b");
+    await r.scan();
+    const read = vi.spyOn(r.store, "read");
+    const commit = vi.spyOn(r.db, "commit");
+    const settle = vi.fn(async () => {});
+    expect((await r.scan({ settle })).changed).toBe(0);
+    expect(read).not.toHaveBeenCalled();
+    expect(settle).not.toHaveBeenCalled();
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it("records a completed scan that found nothing new", async () => {
+    const r = await rig();
+    await r.apply("a");
+    expect((await r.scan()).changed).toBe(0);
+    expect(await r.scannedSeq()).toBe(1);
+  });
+
+  it("an empty scan of an empty folder is fine", async () => {
+    const r = await rig();
+    expect(await r.scan()).toEqual({ changed: 0, emptied: false, skipped: [] });
+  });
+
+  it("touching mtime without changing content makes no new version", async () => {
+    const r = await rig();
+    r.write("a");
+    await r.scan();
+    const before = await r.row("a");
+    r.write("a");
+    expect((await r.scan()).changed).toBe(0);
+    const after = await r.row("a");
+    expect(after.entry).toEqual(before.entry);
+    expect(after.observed!.mtime).toBeGreaterThan(before.observed!.mtime);
+    const read = vi.spyOn(r.store, "read");
+    await r.scan();
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("an edit bumps only my vv component and sets modifiedBy to me", async () => {
+    const r = await rig();
+    await r.apply("a");
+    r.store.userWrite("a", "edited");
+    expect((await r.scan()).changed).toBe(1);
+    expect(await r.entry("a")).toMatchObject({ vv: { peer: 5, me: 1_000_000 }, modifiedBy: "me", size: 6 });
+    expect((await r.db.getFolder(F))!.lastStamp).toBe(1_000_000);
+  });
+
+  it("a delete becomes a tombstone that dominates the old version", async () => {
+    const r = await rig();
+    r.write("d/a", "keep");
+    await r.scan();
+    const [oldDir, oldFile] = [await r.entry("d"), await r.entry("d/a")];
+    r.store.userDelete("d");
+    r.clock.now += 10;
+    expect((await r.scan()).changed).toBe(2);
+    const gone = (await r.journal()).slice(-2);
+    expect(gone.map((e) => e.path)).toEqual(["d/a", "d"]);
+    expect(gone[0]).toMatchObject({ deleted: true, deletedAt: r.clock.now, hash: null, chunks: [], size: 0 });
+    expect(gone[1].kind).toBe("dir");
+    expect(compareVv(gone[0].vv, oldFile.vv)).toBe("a");
+    expect(compareVv(gone[1].vv, oldDir.vv)).toBe("a");
+    expect((await r.row("d/a")).observed).toBeNull();
+    expect((await r.scan()).changed).toBe(0);
+  });
+
+  it("journals a moved file's new path before the delete of its old one", async () => {
+    const r = await rig();
+    r.write("old");
+    await r.scan();
+    r.store.userDelete("old");
+    r.store.userWrite("new", "content of old");
+    await r.scan();
+    expect((await r.journal()).map((e) => [e.path, e.deleted])).toEqual([["new", false], ["old", true]]);
+  });
+
+  it("recreating a deleted file dominates the tombstone, even after pruning and the clock moving back", async () => {
+    const r = await rig();
+    r.write("a");
+    await r.scan();
+    r.store.userDelete("a");
+    await r.scan();
+    const tombstone = await r.entry("a");
+    expect(await r.db.pruneTombstones(F, "me", r.clock.now + 91 * DAY)).toBe(1);
+    r.clock.now = 5;
+    r.write("a");
+    await r.scan();
+    expect(compareVv((await r.entry("a")).vv, tombstone.vv)).toBe("a");
+  });
+
+  it("gives every new version of one scan a higher stamp", async () => {
+    const r = await rig();
+    r.write("a", "b", "c");
+    await r.scan();
+    expect((await r.journal()).map((e) => e.vv.me)).toEqual([1_000_000, 1_000_001, 1_000_002]);
+    expect((await r.db.getFolder(F))!.lastStamp).toBe(1_000_002);
+  });
+
+  it("makes one new version when a path changes between file and dir", async () => {
+    const r = await rig();
+    r.write("x", "y/child");
+    await r.scan();
+    r.store.userDelete("x");
+    r.store.userDelete("y");
+    r.write("x/child", "y");
+    expect((await r.scan()).changed).toBe(4);
+    expect(await r.entry("x")).toMatchObject({ kind: "dir", deleted: false, hash: null });
+    expect(await r.entry("y")).toMatchObject({ kind: "file", deleted: false });
+    expect(await r.entry("y/child")).toMatchObject({ deleted: true });
+  });
+
+  it("a file still being written is skipped, then picked up", async () => {
+    const r = await rig();
+    r.write("growing", "still");
+    const settle = vi.fn(async () => r.store.userWrite("growing", "more and more"));
+    expect(await r.scan({ settle })).toEqual({ changed: 1, emptied: false, skipped: ["growing"] });
+    expect(settle).toHaveBeenCalledExactlyOnceWith(1000);
+    expect(await r.db.getRow(F, "growing")).toBeNull();
+    expect(await r.scan()).toEqual({ changed: 1, emptied: false, skipped: [] });
+    expect((await r.entry("growing")).size).toBe(13);
+  });
+
+  it("skips a file that changes while it is being hashed", async () => {
+    const r = await rig();
+    r.write("a");
+    const read = r.store.read.bind(r.store);
+    vi.spyOn(r.store, "read").mockImplementationOnce(async (path) => {
+      const stream = await read(path);
+      r.store.userWrite(path, "changed underneath");
+      return stream;
+    });
+    expect((await r.scan()).skipped).toEqual(["a"]);
+    expect(await r.db.getRow(F, "a")).toBeNull();
+  });
+
+  it("an unreadable file is skipped, not deleted", async () => {
+    const r = await rig();
+    r.write("a", "b");
+    await r.scan();
+    const before = await r.row("a");
+    r.store.userWrite("a", "new content");
+    r.store.failOn.read = (p) => (p === "a" ? new Error("locked") : null);
+    expect(await r.scan()).toEqual({ changed: 0, emptied: false, skipped: ["a"] });
+    expect(await r.row("a")).toEqual(before);
+  });
+
+  it.each(["nothing left", "one file arrived from a peer", "a file arrived in a dir that was there before"])(
+    "a wiped store deletes nothing until confirmed: %s",
+    async (how) => {
+      const r = await rig();
+      r.write("a", "b", "d/c");
+      await r.scan();
+      r.wipe();
+      if (how === "one file arrived from a peer") await r.apply("new");
+      if (how === "a file arrived in a dir that was there before") await r.apply("d/new");
+      const [head, scanned] = [await r.head(), await r.scannedSeq()];
+      const commit = vi.spyOn(r.db, "commit");
+      const setObserved = vi.spyOn(r.db, "setObserved");
+      expect(await r.scan()).toEqual({ changed: 0, emptied: true, skipped: [] });
+      expect(commit).not.toHaveBeenCalled();
+      expect(setObserved).not.toHaveBeenCalled();
+      expect([await r.head(), await r.scannedSeq()]).toEqual([head, scanned]);
+
+      expect((await r.scan({ allowEmpty: true })).emptied).toBe(false);
+      for (const path of ["a", "b", "d/c"]) expect((await r.entry(path)).deleted).toBe(true);
+    },
+  );
+
+  it("a store wiped after a first sync, before any later scan, counts as emptied", async () => {
+    const r = await rig();
+    for (const path of ["a", "b", "c"]) await r.apply(path);
+    r.wipe();
+    expect((await r.scan()).emptied).toBe(true);
+    expect(await r.head()).toBe(3);
+  });
+
+  it("counts a store holding only ignored files as emptied", async () => {
+    const r = await rig();
+    r.write("a", "b", "c");
+    await r.scan();
+    r.wipe();
+    r.write(".DS_Store");
+    expect((await r.scan()).emptied).toBe(true);
+  });
+
+  it("replacing every file by new ones of the user's own is not emptied", async () => {
+    const r = await rig();
+    r.write("a", "b", "c");
+    await r.scan();
+    r.wipe();
+    r.write("z");
+    expect(await r.scan()).toEqual({ changed: 4, emptied: false, skipped: [] });
+  });
+
+  it("deleting every file but keeping their dir is not emptied", async () => {
+    const r = await rig();
+    r.write("d/a", "d/b", "d/c");
+    await r.scan();
+    for (const p of ["d/a", "d/b", "d/c"]) r.store.userDelete(p);
+    expect(await r.scan()).toEqual({ changed: 3, emptied: false, skipped: [] });
+  });
+
+  it("deleting the only file of a one-file folder is a normal delete", async () => {
+    const r = await rig();
+    r.write("only");
+    await r.scan();
+    r.wipe();
+    expect(await r.scan()).toEqual({ changed: 1, emptied: false, skipped: [] });
+    expect((await r.entry("only")).deleted).toBe(true);
+  });
+
+  it("a list() failure halfway deletes nothing", async () => {
+    const r = await rig();
+    r.write("a", "b", "c");
+    await r.scan();
+    r.write("d");
+    const list = r.store.list.bind(r.store);
+    vi.spyOn(r.store, "list").mockImplementation(async function* () {
+      for await (const item of list()) {
+        yield item;
+        throw new Error("gone");
+      }
+    });
+    await expect(r.scan()).rejects.toThrow("gone");
+    expect(await r.head()).toBe(3);
+  });
+
+  it("leaves ignored paths out and reports refused names", async () => {
+    const r = await rig();
+    r.write("a.part", "node_modules/x", "bad\\name", "ok");
+    expect(await r.scan()).toEqual({ changed: 1, emptied: false, skipped: ["bad\\name"] });
+    expect((await r.journal()).map((e) => e.path)).toEqual(["ok"]);
+  });
+
+  const NFC = "caf\u00e9";
+  const NFD = "cafe\u0301";
+
+  it("skips a name it cannot read under its normalised form, and never deletes it", async () => {
+    const r = await rig();
+    r.write(NFC);
+    await r.scan();
+    r.store.userDelete(NFC);
+    r.write(NFD, `${NFD}-new`);
+    expect(await r.scan()).toEqual({ changed: 0, emptied: false, skipped: [NFD, `${NFD}-new`] });
+    expect((await r.entry(NFC)).deleted).toBe(false);
+    expect((await r.journal()).map((e) => e.path)).toEqual([NFC]);
+  });
+
+  it("journals a differently stored name under its normalised path when the store resolves it", async () => {
+    const r = await rig();
+    r.write(NFD);
+    const [stat, read] = [r.store.stat.bind(r.store), r.store.read.bind(r.store)];
+    vi.spyOn(r.store, "stat").mockImplementation((p) => stat(p.normalize("NFD")));
+    vi.spyOn(r.store, "read").mockImplementation((p) => read(p.normalize("NFD")));
+    expect(await r.scan()).toEqual({ changed: 1, emptied: false, skipped: [] });
+    expect((await r.journal()).map((e) => e.path)).toEqual([NFC]);
+    expect((await r.scan()).changed).toBe(0);
+  });
+
+  it("keeps one of two names that normalise to the same path, and reports the other", async () => {
+    const r = await rig();
+    r.write(NFC, NFD);
+    expect(await r.scan()).toEqual({ changed: 1, emptied: false, skipped: [NFC] });
+    expect((await r.journal()).map((e) => e.path)).toEqual([NFC]);
+    expect((await r.scan()).changed).toBe(0);
+  });
+
+  it("rounds the journaled mtime but keeps the store's own in observed", async () => {
+    const r = await rig();
+    r.clock.now = 1_000_000.75;
+    r.write("a");
+    await r.scan();
+    expect((await r.entry("a")).mtime).toBe(1_000_001);
+    expect((await r.row("a")).observed!.mtime).toBe(1_000_000.75);
+    const read = vi.spyOn(r.store, "read");
+    await r.scan();
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("commits in batches of 200 and records the scan on the last one only", async () => {
+    const r = await rig();
+    for (let i = 0; i < 450; i++) await r.store.mkdir(`d${i}`);
+    const commit = vi.spyOn(r.db, "commit");
+    expect((await r.scan()).changed).toBe(450);
+    expect(commit.mock.calls.map(([, rows, o]) => [rows.length, o?.scanDone])).toEqual([
+      [200, false],
+      [200, false],
+      [50, true],
+    ]);
+    expect(await r.scannedSeq()).toBe(450);
+  });
+
+  it("10 000 unchanged files scan in under 2 s", async () => {
+    const r = await rig();
+    const rows = [];
+    for (let i = 0; i < 10_000; i++) {
+      r.store.userWrite(`f${i}`, "x");
+      const observed = (await r.store.stat(`f${i}`))!;
+      rows.push({
+        entry: {
+          path: `f${i}`,
+          kind: "file" as const,
+          size: 1,
+          mtime: observed.mtime,
+          hash: "h",
+          chunks: [{ hash: "c", size: 1 }],
+          vv: { me: 1 },
+          modifiedBy: "me",
+          deleted: false,
+        },
+        observed: { size: observed.size, mtime: observed.mtime },
+      });
+    }
+    await r.db.commit(F, rows, { scanDone: true });
+    const started = performance.now();
+    expect((await r.scan()).changed).toBe(0);
+    expect(performance.now() - started).toBeLessThan(2000);
+  }, 60_000);
+});
