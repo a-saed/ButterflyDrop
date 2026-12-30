@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'src/**'
+      - 'server/src/**'
       - 'public/**'
       - 'index.html'
       - 'vite.config.ts'
@@ -17,6 +18,7 @@ on:
     branches: [main]
     paths:
       - 'src/**'
+      - 'server/src/**'
       - 'public/**'
       - 'index.html'
       - 'vite.config.ts'
@@ -46,14 +48,20 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      # Before the server's packages exist, exactly as Vercel builds it.
+      - name: Build
+        run: pnpm build
+
+      # The tests run the real signaling server, which has its own packages.
+      - name: Install server dependencies
+        run: pnpm install --frozen-lockfile
+        working-directory: server
+
       - name: Type check
-        run: pnpm exec tsc -b --noEmit
+        run: pnpm typecheck
 
       - name: Lint
         run: pnpm lint
 
       - name: Test
         run: pnpm test
-
-      - name: Build
-        run: pnpm build
