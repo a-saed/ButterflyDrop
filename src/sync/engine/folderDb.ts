@@ -1,0 +1,331 @@
+import { nanoid } from "nanoid";
+import { req } from "../core/db";
+import { compareVv } from "./versions";
+import type { Cursor, DeviceId, Entry, FolderRecord, Hash, LocalRow, Observed, PendingRow } from "./types";
+
+export type RowChange = { entry: Entry; observed: Observed | null };
+
+export interface FolderDb {
+  listFolders(): Promise<FolderRecord[]>;
+  getFolder(id: string): Promise<FolderRecord | null>;
+  /** Read-modify-write in one transaction. Never touches headSeq, lastStamp or scannedSeq. */
+  updateFolder(id: string, fn: (f: FolderRecord | null) => FolderRecord): Promise<FolderRecord>;
+  /** Keeps the record and lastStamp; the journal restarts under a new epoch. */
+  deleteFolderData(id: string): Promise<void>;
+  getRow(id: string, path: string): Promise<LocalRow | null>;
+  allRows(id: string): Promise<Map<string, LocalRow>>;
+  hasLiveChild(id: string, dir: string): Promise<boolean>;
+  /** One transaction. Returns the new headSeq. */
+  commit(
+    id: string,
+    rows: RowChange[],
+    o?: { lastStamp?: number; scanDone?: boolean; pendingDone?: PendingRow[] },
+  ): Promise<number>;
+  setObserved(id: string, path: string, o: Observed): Promise<void>;
+  journal(id: string, afterSeq: number, limit: number): Promise<LocalRow[]>;
+  /** One transaction. false (nothing written) unless epoch matches and fromSeq === receivedUpTo + 1. */
+  receive(
+    id: string,
+    peerId: DeviceId,
+    epoch: string,
+    fromSeq: number,
+    toSeq: number,
+    entries: Entry[],
+  ): Promise<boolean>;
+  listPending(id: string): Promise<PendingRow[]>;
+  dropPending(row: PendingRow): Promise<void>;
+  setPendingError(row: PendingRow, error: string | undefined): Promise<void>;
+  getCursor(id: string, peerId: DeviceId): Promise<Cursor>;
+  resetCursor(id: string, peerId: DeviceId, epoch: string): Promise<void>;
+  setAck(id: string, peerId: DeviceId, epoch: string, seq: number): Promise<void>;
+  findChunk(id: string, hash: Hash): Promise<{ path: string; offset: number; size: number }[]>;
+  pruneTombstones(id: string, now: number): Promise<number>;
+  close(): void;
+}
+
+// path is a column because it is part of the key; chunkKeys feeds the byChunk index.
+type StoredRow = LocalRow & { path: string; chunkKeys: string[] };
+type StoredCursor = Cursor & { folderId: string; peerId: DeviceId };
+
+const STORES = ["folders", "entries", "pending", "cursors"] as const;
+type StoreName = (typeof STORES)[number];
+
+const TOMBSTONE_TTL = 90 * 24 * 60 * 60 * 1000;
+
+// Arrays sort after strings, so this covers every key that starts with `prefix`.
+const under = (...prefix: string[]) => IDBKeyRange.bound(prefix, [...prefix, []]);
+
+const chunkKey = (id: string, hash: Hash) => `${id}:${hash}`;
+
+const toStored = (folderId: string, { entry, observed }: RowChange, localSeq: number): StoredRow => ({
+  folderId,
+  path: entry.path,
+  entry,
+  localSeq,
+  observed,
+  chunkKeys: entry.deleted ? [] : [...new Set(entry.chunks.map((c) => chunkKey(folderId, c.hash)))],
+});
+
+const toRow = ({ folderId, entry, localSeq, observed }: StoredRow): LocalRow => ({
+  folderId,
+  entry,
+  localSeq,
+  observed,
+});
+
+async function readCursor(tx: IDBTransaction, id: string, peerId: DeviceId): Promise<Cursor> {
+  const stored = (await req(tx.objectStore("cursors").get([id, peerId]))) as StoredCursor | undefined;
+  return {
+    epoch: stored?.epoch ?? "",
+    receivedUpTo: stored?.receivedUpTo ?? 0,
+    ackEpoch: stored?.ackEpoch ?? "",
+    ackedUpTo: stored?.ackedUpTo ?? 0,
+  };
+}
+
+const writeCursor = (tx: IDBTransaction, folderId: string, peerId: DeviceId, cursor: Cursor) =>
+  void tx.objectStore("cursors").put({ folderId, peerId, ...cursor });
+
+/** The stored row, unless `receive` has replaced it with another version since `row` was read. */
+async function samePending(tx: IDBTransaction, row: PendingRow): Promise<PendingRow | null> {
+  const key = [row.folderId, row.peerId, row.entry.path];
+  const stored = (await req(tx.objectStore("pending").get(key))) as PendingRow | undefined;
+  return stored && compareVv(stored.entry.vv, row.entry.vv) === "equal" ? stored : null;
+}
+
+async function removePending(tx: IDBTransaction, row: PendingRow): Promise<void> {
+  if (await samePending(tx, row)) tx.objectStore("pending").delete([row.folderId, row.peerId, row.entry.path]);
+}
+
+function createStores(db: IDBDatabase): void {
+  db.createObjectStore("folders", { keyPath: "folderId" });
+  const entries = db.createObjectStore("entries", { keyPath: ["folderId", "path"] });
+  entries.createIndex("bySeq", ["folderId", "localSeq"]);
+  entries.createIndex("byChunk", "chunkKeys", { multiEntry: true });
+  db.createObjectStore("pending", { keyPath: ["folderId", "peerId", "entry.path"] });
+  db.createObjectStore("cursors", { keyPath: ["folderId", "peerId"] });
+}
+
+function openDatabase(name: string): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open(name, 1);
+    let blocked = false;
+    open.onupgradeneeded = () => createStores(open.result);
+    open.onerror = () => reject(open.error);
+    open.onblocked = () => {
+      blocked = true;
+      reject(new Error(`database ${name} is held open by an older version`));
+    };
+    open.onsuccess = () => {
+      const db = open.result;
+      // The request can still succeed after we gave up on it.
+      if (blocked) return db.close();
+      db.onversionchange = () => db.close();
+      resolve(db);
+    };
+  });
+}
+
+export async function openFolderDb(name = "butterfly-sync-folders"): Promise<FolderDb> {
+  const db = await openDatabase(name);
+
+  /** Resolves only once the transaction commits. `body` must await nothing but IndexedDB requests. */
+  async function transact<T>(
+    mode: IDBTransactionMode,
+    stores: readonly StoreName[],
+    body: (tx: IDBTransaction) => Promise<T>,
+  ): Promise<T> {
+    const tx = db.transaction([...stores], mode);
+    const committed = new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error ?? new DOMException("transaction aborted", "AbortError"));
+    });
+    // Handled below; this only stops an early abort from counting as unhandled.
+    committed.catch(() => {});
+    let result: T;
+    try {
+      result = await body(tx);
+    } catch (error) {
+      try {
+        tx.abort();
+      } catch {
+        // A failed request has aborted it already.
+      }
+      throw error;
+    }
+    await committed;
+    return result;
+  }
+
+  const read = <T>(store: StoreName, request: (s: IDBObjectStore) => IDBRequest) =>
+    transact("readonly", [store], (tx) => req(request(tx.objectStore(store)) as IDBRequest<T>));
+
+  return {
+    listFolders: () => read<FolderRecord[]>("folders", (s) => s.getAll()),
+
+    getFolder: async (id) => (await read<FolderRecord | undefined>("folders", (s) => s.get(id))) ?? null,
+
+    updateFolder: (id, fn) =>
+      transact("readwrite", ["folders"], async (tx) => {
+        const folders = tx.objectStore("folders");
+        const old = (await req(folders.get(id))) as FolderRecord | undefined;
+        // Taken before fn runs, which may mutate the record it is given.
+        const counters = {
+          headSeq: old?.headSeq ?? 0,
+          lastStamp: old?.lastStamp ?? 0,
+          scannedSeq: old?.scannedSeq ?? 0,
+        };
+        const record: FolderRecord = { ...fn(old ?? null), folderId: id, ...counters };
+        folders.put(record);
+        return record;
+      }),
+
+    deleteFolderData: (id) =>
+      transact("readwrite", STORES, async (tx) => {
+        tx.objectStore("entries").delete(under(id));
+        tx.objectStore("pending").delete(under(id));
+        tx.objectStore("cursors").delete(under(id));
+        const folders = tx.objectStore("folders");
+        const folder = (await req(folders.get(id))) as FolderRecord | undefined;
+        if (folder) folders.put({ ...folder, headSeq: 0, scannedSeq: 0, epoch: nanoid() });
+      }),
+
+    getRow: async (id, path) => {
+      const row = await read<StoredRow | undefined>("entries", (s) => s.get([id, path]));
+      return row ? toRow(row) : null;
+    },
+
+    allRows: async (id) => {
+      const rows = await read<StoredRow[]>("entries", (s) => s.getAll(under(id)));
+      return new Map(rows.map((r) => [r.path, toRow(r)]));
+    },
+
+    hasLiveChild: (id, dir) =>
+      transact("readonly", ["entries"], async (tx) => {
+        // "0" is the character after "/", so the range is exactly the paths starting `dir/`.
+        const range = IDBKeyRange.bound([id, `${dir}/`], [id, `${dir}0`], false, true);
+        const request = tx.objectStore("entries").openCursor(range);
+        for (let cursor = await req(request); cursor; cursor = await req(request)) {
+          if (!(cursor.value as StoredRow).entry.deleted) return true;
+          cursor.continue();
+        }
+        return false;
+      }),
+
+    commit: (id, rows, o = {}) =>
+      transact("readwrite", ["folders", "entries", "pending"], async (tx) => {
+        const folders = tx.objectStore("folders");
+        const folder = (await req(folders.get(id))) as FolderRecord | undefined;
+        if (!folder) throw new Error(`unknown folder: ${id}`);
+
+        const entries = tx.objectStore("entries");
+        let headSeq = folder.headSeq;
+        for (const row of rows) entries.put(toStored(id, row, ++headSeq));
+        for (const row of o.pendingDone ?? []) await removePending(tx, row);
+        folders.put({
+          ...folder,
+          headSeq,
+          lastStamp: Math.max(folder.lastStamp, o.lastStamp ?? 0),
+          scannedSeq: o.scanDone ? headSeq : folder.scannedSeq,
+        });
+        return headSeq;
+      }),
+
+    setObserved: (id, path, observed) =>
+      transact("readwrite", ["entries"], async (tx) => {
+        const entries = tx.objectStore("entries");
+        const row = (await req(entries.get([id, path]))) as StoredRow | undefined;
+        if (row) entries.put({ ...row, observed });
+      }),
+
+    journal: async (id, afterSeq, limit) => {
+      // getAll reads a count of 0 as "no limit".
+      if (limit <= 0) return [];
+      const range = IDBKeyRange.bound([id, afterSeq], [id, Infinity], true);
+      const rows = await transact("readonly", ["entries"], (tx) =>
+        req(tx.objectStore("entries").index("bySeq").getAll(range, limit)),
+      );
+      return (rows as StoredRow[]).map(toRow);
+    },
+
+    receive: (id, peerId, epoch, fromSeq, toSeq, incoming) =>
+      transact("readwrite", ["cursors", "pending"], async (tx) => {
+        const cursor = await readCursor(tx, id, peerId);
+        if (epoch !== cursor.epoch || fromSeq !== cursor.receivedUpTo + 1 || toSeq < fromSeq) return false;
+        writeCursor(tx, id, peerId, { ...cursor, receivedUpTo: toSeq });
+        const pending = tx.objectStore("pending");
+        for (const entry of incoming) pending.put({ folderId: id, peerId, entry });
+        return true;
+      }),
+
+    listPending: (id) => read<PendingRow[]>("pending", (s) => s.getAll(under(id))),
+
+    dropPending: (row) => transact("readwrite", ["pending"], (tx) => removePending(tx, row)),
+
+    setPendingError: (row, error) =>
+      transact("readwrite", ["pending"], async (tx) => {
+        const stored = await samePending(tx, row);
+        if (!stored) return;
+        const { folderId, peerId, entry } = stored;
+        const next: PendingRow = { folderId, peerId, entry };
+        if (error !== undefined) next.error = error;
+        tx.objectStore("pending").put(next);
+      }),
+
+    getCursor: (id, peerId) => transact("readonly", ["cursors"], (tx) => readCursor(tx, id, peerId)),
+
+    resetCursor: (id, peerId, epoch) =>
+      transact("readwrite", ["cursors", "pending"], async (tx) => {
+        const cursor = await readCursor(tx, id, peerId);
+        writeCursor(tx, id, peerId, { ...cursor, epoch, receivedUpTo: 0 });
+        tx.objectStore("pending").delete(under(id, peerId));
+      }),
+
+    setAck: (id, peerId, epoch, seq) =>
+      transact("readwrite", ["cursors"], async (tx) => {
+        const cursor = await readCursor(tx, id, peerId);
+        const ackedUpTo = cursor.ackEpoch === epoch ? Math.max(cursor.ackedUpTo, seq) : seq;
+        writeCursor(tx, id, peerId, { ...cursor, ackEpoch: epoch, ackedUpTo });
+      }),
+
+    findChunk: async (id, hash) => {
+      const rows = await transact("readonly", ["entries"], (tx) =>
+        req(tx.objectStore("entries").index("byChunk").getAll(chunkKey(id, hash))),
+      );
+      return (rows as StoredRow[]).flatMap(({ path, entry }) => {
+        const found: { path: string; offset: number; size: number }[] = [];
+        let offset = 0;
+        for (const chunk of entry.chunks) {
+          if (chunk.hash === hash) found.push({ path, offset, size: chunk.size });
+          offset += chunk.size;
+        }
+        return found;
+      });
+    },
+
+    pruneTombstones: (id, now) =>
+      transact("readwrite", ["folders", "entries", "cursors"], async (tx) => {
+        const folder = (await req(tx.objectStore("folders").get(id))) as FolderRecord | undefined;
+        if (!folder) return 0;
+        // The acknowledgement every listed member has reached. FolderDb can't tell which member is this
+        // device, so the caller has to setAck for itself too or nothing is ever pruned.
+        let acked = Infinity;
+        for (const member of folder.members) {
+          if (member.removedAt !== undefined) continue;
+          const cursor = await readCursor(tx, id, member.deviceId);
+          acked = Math.min(acked, cursor.ackEpoch === folder.epoch ? cursor.ackedUpTo : 0);
+        }
+
+        const entries = tx.objectStore("entries");
+        const rows = (await req(entries.getAll(under(id)))) as StoredRow[];
+        const expired = rows.filter(
+          ({ entry, localSeq }) =>
+            entry.deleted && now - (entry.deletedAt ?? now) > TOMBSTONE_TTL && localSeq <= acked,
+        );
+        for (const row of expired) entries.delete([id, row.path]);
+        return expired.length;
+      }),
+
+    close: () => db.close(),
+  };
+}

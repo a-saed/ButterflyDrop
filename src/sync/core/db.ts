@@ -37,7 +37,7 @@ export function createMemorySyncDb(): SyncDb {
 
 const DB_NAME = "butterfly-sync";
 
-function req<T>(r: IDBRequest<T>): Promise<T> {
+export function req<T>(r: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     r.onsuccess = () => resolve(r.result);
     r.onerror = () => reject(r.error);
