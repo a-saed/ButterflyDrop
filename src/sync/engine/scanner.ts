@@ -41,8 +41,15 @@ async function listStore(store: LocalStore, skipped: string[]): Promise<Map<stri
   for (const item of items) {
     if (isIgnored(item.path)) continue;
     const path = normalisePath(item.path);
-    if (path === null || listed.has(path)) skipped.push(item.path);
-    else listed.set(path, { ...item, path, raw: item.path });
+    if (path === null) {
+      skipped.push(item.path);
+      continue;
+    }
+    const other = listed.get(path);
+    // Of two names for one path, the one already normalised wins: it is what a read of `path` opens.
+    const replaces = other && item.path === path;
+    if (other) skipped.push(replaces ? other.raw : item.path);
+    if (!other || replaces) listed.set(path, { ...item, path, raw: item.path });
   }
   return listed;
 }
@@ -57,17 +64,43 @@ async function statAs(store: LocalStore, path: string, kind: "file" | "dir") {
   }
 }
 
-/** The store no longer holds what it held at the last scan, only what was written into it since. */
+/** null if the store cannot read the file; any other failure propagates. */
+async function hashStored(store: LocalStore, path: string) {
+  let unreadable = false;
+  const fromStore = <T>(p: Promise<T>) =>
+    p.catch((error: unknown) => {
+      unreadable = true;
+      throw error;
+    });
+  try {
+    const reader = (await fromStore(store.read(path))).getReader();
+    const source = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const next = await fromStore(reader.read());
+        if (next.done) controller.close();
+        else controller.enqueue(next.value);
+      },
+    });
+    return await hashFile(source).catch(async (error: unknown) => {
+      await reader.cancel().catch(() => {});
+      throw error;
+    });
+  } catch (error) {
+    if (unreadable) return null;
+    throw error;
+  }
+}
+
+/** Files are missing, and nothing is left but what the applier wrote into the store after them. */
 function looksEmptied(listed: Map<string, Listed>, rows: Map<string, LocalRow>, scannedSeq: number): boolean {
-  const files = [...rows.values()].filter(isLiveFile);
-  if (listed.size === 0) return files.length >= EMPTIED_MIN_FILES;
+  const missing = [...rows.values()].filter((r) => isLiveFile(r) && !listed.has(r.entry.path));
+  if (missing.length < EMPTIED_MIN_FILES) return false;
 
-  const before = files.filter((r) => r.localSeq <= scannedSeq);
-  if (before.length < EMPTIED_MIN_FILES || before.some((r) => listed.has(r.entry.path))) return false;
-
+  // Not scannedSeq alone: the wipe may come before any scan has seen the files.
+  const since = missing.reduce((max, r) => Math.max(max, r.localSeq), scannedSeq);
   const written = (path: string) => {
     const row = rows.get(path);
-    return row !== undefined && !row.entry.deleted && row.localSeq > scannedSeq;
+    return row !== undefined && !row.entry.deleted && row.localSeq > since;
   };
   // Writing a file recreates its parent dirs without journaling them again.
   const parents = new Set<string>();
@@ -85,9 +118,8 @@ export async function scanFolder(folderId: string, d: ScanDeps): Promise<ScanRes
   const rows = await d.db.allRows(folderId);
   const skipped: string[] = [];
   const listed = await listStore(d.store, skipped);
-  if (!d.allowEmpty && looksEmptied(listed, rows, folder.scannedSeq)) {
-    return { changed: 0, emptied: true, skipped };
-  }
+  const emptied = (listing: Map<string, Listed>) => !d.allowEmpty && looksEmptied(listing, rows, folder.scannedSeq);
+  if (emptied(listed)) return { changed: 0, emptied: true, skipped };
 
   let lastStamp = folder.lastStamp;
   const version = (content: Content, deletedAt?: number): Entry => {
@@ -98,7 +130,7 @@ export async function scanFolder(folderId: string, d: ScanDeps): Promise<ScanRes
     return entry;
   };
 
-  const dirs: RowChange[] = [];
+  const newDirs: Listed[] = [];
   const changing: { item: Listed; first: Observed }[] = [];
   for (const item of listed.values()) {
     const { path, raw, kind } = item;
@@ -116,9 +148,7 @@ export async function scanFolder(folderId: string, d: ScanDeps): Promise<ScanRes
     const row = rows.get(path);
     const known = row && !row.entry.deleted && row.entry.kind === kind ? row : undefined;
     if (kind === "dir") {
-      if (known) continue;
-      const mtime = Math.round(seen.mtime);
-      dirs.push({ entry: version({ path, kind, size: 0, mtime, hash: null, chunks: [] }), observed: null });
+      if (!known) newDirs.push(item);
     } else if (!known?.observed || !same(known.observed, seen)) {
       const first = await statAs(d.store, path, kind);
       if (first) changing.push({ item, first });
@@ -129,36 +159,7 @@ export async function scanFolder(folderId: string, d: ScanDeps): Promise<ScanRes
   const missing = [...rows.values()]
     .filter((r) => !r.entry.deleted && !listed.has(r.entry.path))
     .map((r) => r.entry.path);
-  if (changing.length > 0 || missing.length > 0) await d.settle(SETTLE_MS);
-
-  const files: RowChange[] = [];
-  const touched: { path: string; observed: Observed }[] = [];
-  for (const { item, first } of changing) {
-    const { path, raw } = item;
-    const before = await statAs(d.store, path, "file");
-    let hashed: Awaited<ReturnType<typeof hashFile>> | null = null;
-    if (before && same(first, before)) {
-      try {
-        hashed = await hashFile(await d.store.read(path));
-      } catch {
-        // Reported below; the index row stays as it is.
-      }
-    }
-    const after = hashed && (await statAs(d.store, path, "file"));
-    if (!hashed || !before || !after || !same(before, after) || hashed.size !== after.size) {
-      skipped.push(raw);
-      continue;
-    }
-
-    const observed = { size: after.size, mtime: after.mtime };
-    const row = rows.get(path);
-    if (row && isLiveFile(row) && row.entry.hash === hashed.hash) {
-      touched.push({ path, observed });
-    } else {
-      const content: Content = { path, kind: "file", mtime: Math.round(after.mtime), ...hashed };
-      files.push({ entry: version(content), observed });
-    }
-  }
+  if (newDirs.length > 0 || changing.length > 0 || missing.length > 0) await d.settle(SETTLE_MS);
 
   // One listing can miss a path that is being replaced, so each absence is confirmed.
   const gone: string[] = [];
@@ -169,29 +170,64 @@ export async function scanFolder(folderId: string, d: ScanDeps): Promise<ScanRes
       skipped.push(path);
     }
   }
+  // A wipe during the first listing leaves it looking partly full.
+  if (gone.length >= EMPTIED_MIN_FILES && !d.allowEmpty && emptied(await listStore(d.store, []))) {
+    return { changed: 0, emptied: true, skipped };
+  }
+
+  // Nothing is written above this line.
+  let changed = 0;
+  let batch: RowChange[] = [];
+  const commit = (scanDone: boolean) => d.db.commit(folderId, batch, { lastStamp, scanDone });
+  // A full batch waits for the next change, so that the last commit is never an empty one.
+  const add = async (change: RowChange) => {
+    if (batch.length === BATCH) {
+      await commit(false);
+      batch = [];
+    }
+    batch.push(change);
+    changed++;
+  };
+
+  for (const { path, raw } of newDirs) {
+    const found = await statAs(d.store, path, "dir");
+    if (!found) {
+      skipped.push(raw);
+      continue;
+    }
+    const content: Content = { path, kind: "dir", size: 0, mtime: Math.round(found.mtime), hash: null, chunks: [] };
+    await add({ entry: version(content), observed: null });
+  }
+
+  for (const { item, first } of changing) {
+    const { path, raw } = item;
+    const before = await statAs(d.store, path, "file");
+    const hashed = before && same(first, before) ? await hashStored(d.store, path) : null;
+    const after = hashed && (await statAs(d.store, path, "file"));
+    if (!hashed || !before || !after || !same(before, after) || hashed.size !== after.size) {
+      skipped.push(raw);
+      continue;
+    }
+
+    const observed = { size: after.size, mtime: after.mtime };
+    const row = rows.get(path);
+    if (row && isLiveFile(row) && row.entry.hash === hashed.hash) {
+      await d.db.setObserved(folderId, path, observed);
+    } else {
+      const content: Content = { path, kind: "file", mtime: Math.round(after.mtime), ...hashed };
+      await add({ entry: version(content), observed });
+    }
+  }
 
   const deletedAt = d.now();
   // Reverse order puts children before their parents.
-  const tombstones: RowChange[] = gone
-    .sort()
-    .reverse()
-    .map((path) => {
-      const { kind, mtime } = rows.get(path)!.entry;
-      const content: Content = { path, kind, size: 0, mtime, hash: null, chunks: [] };
-      return { entry: version(content, deletedAt), observed: null };
-    });
-
-  for (const { path, observed } of touched) await d.db.setObserved(folderId, path, observed);
-
-  const changes = [...dirs, ...files, ...tombstones];
-  // An idle scan of an already recorded journal must not cost a durable write.
-  if (changes.length > 0 || folder.scannedSeq !== folder.headSeq) {
-    let at = 0;
-    do {
-      const batch = changes.slice(at, at + BATCH);
-      at += BATCH;
-      await d.db.commit(folderId, batch, { lastStamp, scanDone: at >= changes.length });
-    } while (at < changes.length);
+  for (const path of gone.sort().reverse()) {
+    const { kind, mtime } = rows.get(path)!.entry;
+    const content: Content = { path, kind, size: 0, mtime, hash: null, chunks: [] };
+    await add({ entry: version(content, deletedAt), observed: null });
   }
-  return { changed: changes.length, emptied: false, skipped };
+
+  // An idle scan of an already recorded journal must not cost a durable write.
+  if (changed > 0 || folder.scannedSeq !== folder.headSeq) await commit(true);
+  return { changed, emptied: false, skipped };
 }

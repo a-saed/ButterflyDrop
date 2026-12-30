@@ -379,9 +379,109 @@ describe("scanFolder", () => {
   it("keeps one of two names that normalise to the same path, and reports the other", async () => {
     const r = await rig();
     r.write(NFC, NFD);
-    expect(await r.scan()).toEqual({ changed: 1, emptied: false, skipped: [NFC] });
+    expect(await r.scan()).toEqual({ changed: 1, emptied: false, skipped: [NFD] });
     expect((await r.journal()).map((e) => e.path)).toEqual([NFC]);
     expect((await r.scan()).changed).toBe(0);
+  });
+
+  it("takes the first in code-unit order when neither name is normalised", async () => {
+    const r = await rig();
+    const [decomposed, angstrom] = ["A\u030a", "\u212b"];
+    r.write(angstrom, decomposed);
+    const stat = r.store.stat.bind(r.store);
+    const read = r.store.read.bind(r.store);
+    vi.spyOn(r.store, "stat").mockImplementation(() => stat(decomposed));
+    vi.spyOn(r.store, "read").mockImplementation(() => read(decomposed));
+    expect(await r.scan()).toEqual({ changed: 1, emptied: false, skipped: [angstrom] });
+    expect((await r.journal()).map((e) => e.path)).toEqual(["\u00c5"]);
+  });
+
+  it("counts a wipe after the first sync as emptied although no scan has seen the files", async () => {
+    const r = await rig();
+    await r.scan();
+    for (let i = 0; i < 10; i++) await r.apply(`f${i}`);
+    r.wipe();
+    await r.apply("late");
+    expect((await r.scan()).emptied).toBe(true);
+    expect(await r.head()).toBe(11);
+  });
+
+  it("counts a wipe after a first scan that died between batches as emptied", async () => {
+    const r = await rig();
+    for (let i = 0; i < 250; i++) r.store.userWrite(`f${i}`, `${i}`);
+    const commit = r.db.commit.bind(r.db);
+    const spy = vi.spyOn(r.db, "commit").mockImplementationOnce(commit).mockRejectedValueOnce(new Error("killed"));
+    await expect(r.scan()).rejects.toThrow("killed");
+    spy.mockRestore();
+    expect([await r.head(), await r.scannedSeq()]).toEqual([200, 0]);
+    r.wipe();
+    await r.apply("new");
+    expect((await r.scan()).emptied).toBe(true);
+    expect(await r.head()).toBe(201);
+  });
+
+  it("a store wiped while it is being listed deletes nothing", async () => {
+    const r = await rig();
+    r.write("a", "b", "c", "d");
+    await r.scan();
+    const list = r.store.list.bind(r.store);
+    vi.spyOn(r.store, "list").mockImplementationOnce(async function* () {
+      for await (const item of list()) {
+        yield item;
+        r.wipe();
+        return;
+      }
+    });
+    const commit = vi.spyOn(r.db, "commit");
+    expect(await r.scan()).toEqual({ changed: 0, emptied: true, skipped: [] });
+    expect(commit).not.toHaveBeenCalled();
+    expect(await r.head()).toBe(4);
+  });
+
+  it("commits file batches while hashing, so a killed scan keeps its progress", async () => {
+    const r = await rig();
+    for (let i = 0; i < 450; i++) r.store.userWrite(`f${i}`, `${i}`);
+    const read = vi.spyOn(r.store, "read");
+    const commit = r.db.commit.bind(r.db);
+    const spy = vi.spyOn(r.db, "commit").mockImplementationOnce(commit).mockRejectedValueOnce(new Error("killed"));
+    await expect(r.scan()).rejects.toThrow("killed");
+    expect(read.mock.calls.length).toBeLessThan(450);
+    expect(await r.head()).toBe(200);
+    spy.mockRestore();
+    read.mockClear();
+    expect((await r.scan()).changed).toBe(250);
+    expect(read).toHaveBeenCalledTimes(250);
+    expect(await r.scannedSeq()).toBe(450);
+  });
+
+  it("skips a new dir that is gone or has become a file after the settle wait", async () => {
+    const r = await rig();
+    await r.store.mkdir("gone");
+    await r.store.mkdir("swapped");
+    const settle = vi.fn(async () => {
+      r.store.userDelete("gone");
+      r.store.userDelete("swapped");
+      r.write("swapped");
+    });
+    expect(await r.scan({ settle })).toEqual({ changed: 0, emptied: false, skipped: ["gone", "swapped"] });
+    expect(settle).toHaveBeenCalledExactlyOnceWith(1000);
+    expect(await r.journal()).toEqual([]);
+  });
+
+  it("skips a file whose stream fails partway", async () => {
+    const r = await rig();
+    r.write("a");
+    vi.spyOn(r.store, "read").mockResolvedValue(
+      new ReadableStream({ pull: (c) => c.error(new Error("disk")) }),
+    );
+    expect(await r.scan()).toEqual({ changed: 0, emptied: false, skipped: ["a"] });
+  });
+
+  it("does not report a failure to hash as an unreadable file", async () => {
+    const r = await rig();
+    r.write("a");
+    vi.spyOn(crypto.subtle, "digest").mockRejectedValue(new Error("no memory"));
+    await expect(r.scan()).rejects.toThrow("no memory");
   });
 
   it("rounds the journaled mtime but keeps the store's own in observed", async () => {
