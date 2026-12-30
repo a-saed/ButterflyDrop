@@ -111,6 +111,8 @@ export class SyncPeer {
   private retryTimer: Timer | null = null;
   private connectTimer: Timer | null = null;
   private pongTimer: Timer | null = null;
+  /** Re-checks an answered attempt spared by `remoteUp` once its grace ends. */
+  private graceTimer: Timer | null = null;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -166,7 +168,8 @@ export class SyncPeer {
    * The server says this device just (re-)registered. An offer we sent while it had no socket was
    * dropped, so (offerer only) abandon an attempt that has no answer yet and start over now, with
    * the backoff reset. Left alone: a connected link, an attempt younger than
-   * ANSWERED_ATTEMPT_GRACE_MS that already has the answer (its offer got through; let it finish), and any
+   * ANSWERED_ATTEMPT_GRACE_MS that already has the answer (its offer got through; let it finish, but
+   * replace it if it still isn't open when the grace ends), and any
    * peer-up within REMOTE_UP_COALESCE_MS of the attempt the previous one started. The answerer
    * waits for the offer.
    */
@@ -175,7 +178,14 @@ export class SyncPeer {
     this.online = true; // it registered, so it is reachable through the server
     const c = this.conn;
     const now = Date.now();
-    if (c?.remoteRequested && now - c.startedAt < ANSWERED_ATTEMPT_GRACE_MS) return;
+    if (c?.remoteRequested && now - c.startedAt < ANSWERED_ATTEMPT_GRACE_MS) {
+      // teardown() clears this timer, so it only ever fires for `c`.
+      this.graceTimer ??= setTimeout(() => {
+        this.graceTimer = null;
+        if (this.online) this.remoteUp();
+      }, c.startedAt + ANSWERED_ATTEMPT_GRACE_MS - now);
+      return;
+    }
     const recent = this.lastRemoteUpAt !== null && now - this.lastRemoteUpAt < REMOTE_UP_COALESCE_MS;
     if (recent && (c || this.retryTimer)) return; // that attempt (or its retry) is still on its way
     this.lastRemoteUpAt = now;
@@ -589,7 +599,7 @@ export class SyncPeer {
     this.retryTimer = null;
   }
 
-  private clearTimer(k: "connectTimer" | "pongTimer"): void {
+  private clearTimer(k: "connectTimer" | "pongTimer" | "graceTimer"): void {
     const t = this[k];
     if (t) clearTimeout(t);
     this[k] = null;
@@ -598,6 +608,7 @@ export class SyncPeer {
   private clearLinkTimers(): void {
     this.clearTimer("connectTimer");
     this.clearTimer("pongTimer");
+    this.clearTimer("graceTimer");
     if (this.statsTimer) clearInterval(this.statsTimer);
     if (this.pingTimer) clearInterval(this.pingTimer);
     this.statsTimer = this.pingTimer = null;

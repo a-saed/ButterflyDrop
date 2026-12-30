@@ -296,7 +296,10 @@ export class PairingSession {
    */
   private onServerError(e: SignalEvents["server-error"]): void {
     const ph = this._state.phase;
-    if (e.code === "rate-limited" && (ph === "creating" || ph === "joining")) this.fail("rate-limited", false);
+    if (e.code === "rate-limited" && (ph === "creating" || ph === "joining")) {
+      // It may not have been ours: a join that did go through must not leave the inviter waiting.
+      this.fail("rate-limited", ph === "joining");
+    }
   }
 
   private onClosed(e: SignalEvents["invite-closed"]): void {

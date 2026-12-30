@@ -543,6 +543,57 @@ describe("SyncPeer", () => {
       pb2.close();
     });
 
+    it("a peer-up ignored during the answered grace is re-checked once the grace ends (answerer reloaded early)", async () => {
+      let release: (() => void) | null = null;
+      net.onCreate = (pc) =>
+        queueMicrotask(() => {
+          const pair = pc.channelPair;
+          if (!pair || release) return;
+          const open = pair.open;
+          pair.open = () => void (release = open); // the first link never opens
+        });
+      pa.setOnline(true);
+      pb.setOnline(true);
+      await settle(() => release !== null);
+      await vi.advanceTimersByTimeAsync(500);
+      const pb2 = new SyncPeer({
+        identity: b,
+        remote: trusted(a),
+        signal: router.signal(b.deviceId),
+        createPc: net.createPc,
+        onFrame: () => {},
+      });
+      router.peers.set(b.deviceId, pb2);
+      pb2.setOnline(true);
+      pa.remoteUp(); // the only peer-up this reload produces
+      expect(net.pcs[0].connectionState).not.toBe("closed");
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(net.pcs[0].connectionState).toBe("closed");
+      await settle(() => pa.state === "connected" && pb2.state === "connected"); // no 30 s timeout
+      expect(net.pcs).toHaveLength(4);
+      pb2.close();
+    });
+
+    it("the re-check leaves a link that opened in the meantime alone", async () => {
+      let release: (() => void) | null = null;
+      net.onCreate = (pc) =>
+        queueMicrotask(() => {
+          const pair = pc.channelPair;
+          if (!pair || release) return;
+          const open = pair.open;
+          pair.open = () => void (release = open);
+        });
+      pa.setOnline(true);
+      pb.setOnline(true);
+      await settle(() => release !== null);
+      pa.remoteUp();
+      release!();
+      await settle(bothConnected);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(bothConnected()).toBe(true);
+      expect(net.pcs).toHaveLength(2);
+    });
+
     it("a peer-up flood with no answer is coalesced (≤ 1 new attempt per second)", async () => {
       router.setDrop(() => true); // the answerer never hears the offers
       pb.setOnline(true);

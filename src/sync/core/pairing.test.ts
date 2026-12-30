@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { SyncHub } from "../../../server/src/sync/hub";
 import { createIdentity, type Identity, type Platform } from "./identity";
 import { createMemorySyncDb, type SyncDb, type TrustedDevice } from "./db";
@@ -482,9 +482,12 @@ describe("PairingSession when the server rate-limits", () => {
     b.dropOutgoing("sync-invite-join"); // the server never sees the join…
     b.session.join(link);
     expect(phase(b)).toBe("joining");
+    const closeInvite = vi.spyOn(b.signal, "closeInvite");
     b.inject({ type: "sync-error", code: "rate-limited" }); // …and answers rate-limited
     await waitFor(() => phase(b) === "error", 1000);
     expect(b.session.state).toEqual({ phase: "error", code: "rate-limited" });
+    // The error names no request, so the join may have gone through: don't leave the inviter hanging.
+    expect(closeInvite).toHaveBeenCalledOnce();
     stop(a, b);
   });
 });
