@@ -119,7 +119,9 @@ export class SyncPeer {
   constructor(opts: SyncPeerOptions) {
     this.opts = opts;
     this.offerer = isOfferer(opts.identity.deviceId, opts.remote.deviceId);
-    this.createPc = opts.createPc ?? (() => createPeerConnection());
+    // No candidate pool: with one, Chromium's answering side now and then gathers no candidates at
+    // all (5 of 51 pairings, 0 of 56 without), and the link only comes up after CONNECT_TIMEOUT_MS.
+    this.createPc = opts.createPc ?? (() => createPeerConnection({ iceCandidatePoolSize: 0 }));
   }
 
   get state(): LinkState {

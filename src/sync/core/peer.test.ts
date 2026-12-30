@@ -1,11 +1,12 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 // The real config module touches `window`/`fetch` at import time; SyncPeer tests always inject createPc.
-vi.mock("@/lib/webrtc/config", () => ({
-  createPeerConnection: () => {
+const { createPeerConnection } = vi.hoisted(() => ({
+  createPeerConnection: vi.fn<(override?: Partial<RTCConfiguration>) => RTCPeerConnection>(() => {
     throw new Error("tests must inject createPc");
-  },
+  }),
 }));
+vi.mock("@/lib/webrtc/config", () => ({ createPeerConnection }));
 
 import { SyncPeer } from "./peer";
 import { createIdentity, type Identity, type Platform } from "./identity";
@@ -413,6 +414,16 @@ describe("SyncPeer", () => {
     await vi.advanceTimersByTimeAsync(1000);
     expect(pa.state).toBe("connecting");
     expect(net.pcs).toHaveLength(2);
+  });
+
+  it("creates real connections without ICE pre-gathering (Chromium answerers can hang with it)", () => {
+    const opts = { identity: a, remote: trusted(b), signal: { sendSignal: () => {} }, onFrame: () => {} };
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const offerer = new SyncPeer(opts);
+    offerer.setOnline(true);
+    expect(createPeerConnection).toHaveBeenCalledWith({ iceCandidatePoolSize: 0 });
+    offerer.close();
+    errors.mockRestore();
   });
 
   describe("remoteUp", () => {
