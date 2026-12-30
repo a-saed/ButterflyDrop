@@ -134,4 +134,6 @@ Speed is the app's own test (1 MB = 1024 × 1024 bytes).
 | 2026-12-30 | Linux Chrome → iPhone Safari | Same | Cloudflare relay | 203 ms | 0.8, then 0.2 MB/s (16 MB) | Stayed connected (owner). From the laptop, UDP relay carried no data; TCP and TLS did |
 | 2026-12-30 | iPhone Safari → Linux Chrome | Same | Cloudflare relay | – | 0.3 MB/s (16 MB) | |
 
+After being in the background, the iPhone page reconnected to the server by itself, without a reload (4 times, server log).
+
 Not measured yet: same Wi‑Fi (the 60 MB/s target), Android, two separate mobile networks.
