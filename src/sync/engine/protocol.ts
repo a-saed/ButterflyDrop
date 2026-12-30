@@ -1,4 +1,4 @@
-import { isIgnored, normalisePath } from "./paths";
+import { isIgnored, MAX_PATH, normalisePath } from "./paths";
 import type { ChunkRef, DeviceId, Entry, Hash, LocalRow, Member, Vv } from "./types";
 
 export interface SharedFolder {
@@ -31,13 +31,13 @@ const PUBLIC_KEY = /^[A-Za-z0-9_-]{1,1024}$/;
 
 const MIN_CHUNK = 64 * 1024;
 const MAX_CHUNK = 1024 * 1024;
-const MAX_CHUNKS = 200_000;
+export const MAX_CHUNKS = 200_000;
 const MAX_MEMBERS = 64;
 const MAX_VV = 64;
 const MAX_NAME = 100;
 const MAX_ENTRIES = 5000;
 const MAX_FOLDERS = 10_000;
-const MAX_TIME = 8.64e15;
+export const MAX_TIME = 8.64e15;
 const MAX_REQUEST_ID = 0xffffffff;
 const BATCH_BYTES = 48 * 1024;
 
@@ -83,7 +83,7 @@ function name(v: unknown): string {
 }
 
 function path(v: unknown): string {
-  check(typeof v === "string" && normalisePath(v) === v && !isIgnored(v));
+  check(typeof v === "string" && v.length <= MAX_PATH && normalisePath(v) === v && !isIgnored(v));
   return v as string;
 }
 

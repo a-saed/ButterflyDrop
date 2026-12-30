@@ -216,6 +216,13 @@ describe("parseFrame", () => {
     ["a chunk request over 1 MiB", () => ({ t: "CHUNK_REQ", requestId: 1, folderId: FOLDER, hash: H, size: MiB + 1 })],
   ];
 
+  it("rejects a huge run of combining marks quickly", () => {
+    const frame = withEntry(file({ path: "a" + "\u0301\u0316".repeat(200_000) }));
+    const start = performance.now();
+    expect(parseFrame(frame)).toBeNull();
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+
   it.each(bad)("rejects %s", (_, make) => {
     expect(parseFrame(make())).toBeNull();
   });

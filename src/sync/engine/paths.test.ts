@@ -15,6 +15,12 @@ describe("normalisePath", () => {
     expect(normalisePath("...")).toBe("...");
     expect(normalisePath("\u{1f98b}.png")).toBe("\u{1f98b}.png");
   });
+  it("refuses an absurdly long path before normalising it, which would take quadratic time", () => {
+    const marks = "a" + "\u0301\u0316".repeat(200_000);
+    const start = performance.now();
+    expect(normalisePath(marks)).toBeNull();
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
   it("refuses unsafe paths", () => {
     for (const bad of ["", "/a", "a/", "a//b", ".", "../a", "a/../b", "a\\b", "a\u0000b", "a\nb", "a\u007fb",
       "a\ud800b", "a\udc00", "x".repeat(256), "\u00e9".repeat(128), "a/".repeat(600) + "b"])

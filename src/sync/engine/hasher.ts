@@ -12,12 +12,20 @@ export async function sha256(data: Uint8Array): Promise<Hash> {
   return toB64url(await digest(data));
 }
 
-export async function hashFile(s: ReadableStream<Uint8Array>): Promise<{ size: number; hash: Hash; chunks: ChunkRef[] }> {
+export class TooManyChunksError extends Error {
+  override name = "TooManyChunksError";
+}
+
+export async function hashFile(
+  s: ReadableStream<Uint8Array>,
+  maxChunks = Infinity,
+): Promise<{ size: number; hash: Hash; chunks: ChunkRef[] }> {
   const chunker = new Chunker();
   const chunks: ChunkRef[] = [];
   const digests: Uint8Array[] = [];
   let size = 0;
   const add = async (chunk: Uint8Array) => {
+    if (chunks.length >= maxChunks) throw new TooManyChunksError();
     const raw = await digest(chunk);
     digests.push(raw);
     chunks.push({ hash: toB64url(raw), size: chunk.length });

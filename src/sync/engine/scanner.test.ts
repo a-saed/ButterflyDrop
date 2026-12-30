@@ -3,9 +3,20 @@ import { nanoid } from "nanoid";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryStore } from "../testing/memoryStore";
 import { openFolderDb, type FolderDb } from "./folderDb";
+import { decodeControl, encodeControl, Reassembler } from "./frames";
+import { batchEntries, parseFrame } from "./protocol";
 import { scanFolder, type ScanDeps } from "./scanner";
 import type { Entry, LocalRow } from "./types";
 import { compareVv } from "./versions";
+
+// Lowered by one test: a file over the real limit would be more than 12 GiB.
+const limit = vi.hoisted(() => ({ chunks: 200_000 }));
+vi.mock("./protocol", async (original) => ({
+  ...(await original<typeof import("./protocol")>()),
+  get MAX_CHUNKS() {
+    return limit.chunks;
+  },
+}));
 
 const F = "folder-1";
 const DAY = 24 * 60 * 60 * 1000;
@@ -14,6 +25,7 @@ const opened: FolderDb[] = [];
 afterEach(() => {
   for (const db of opened.splice(0)) db.close();
   vi.restoreAllMocks();
+  limit.chunks = 200_000;
 });
 
 async function rig() {
@@ -547,4 +559,84 @@ describe("scanFolder", () => {
     expect((await r.scan()).changed).toBe(0);
     expect(performance.now() - started).toBeLessThan(2000);
   }, 60_000);
+});
+
+describe("what a scan journals is accepted by peers", () => {
+  const me = "m".repeat(22);
+
+  async function overWire(r: Awaited<ReturnType<typeof rig>>) {
+    const rows = await r.db.journal(F, 0, 100_000);
+    const reassembler = new Reassembler();
+    let fromSeq = 1;
+    const received: Entry[] = [];
+    for (const batch of batchEntries(rows)) {
+      const toSeq = batch.at(-1)!.localSeq;
+      const frame = {
+        t: "INDEX",
+        folderId: "f".repeat(22),
+        epoch: "e".repeat(22),
+        fromSeq,
+        toSeq,
+        headSeq: rows.at(-1)!.localSeq,
+        entries: batch.map((row) => row.entry),
+      };
+      let payload: Uint8Array | undefined;
+      for (const piece of encodeControl(frame, 1)) payload = reassembler.push(piece)?.payload;
+      const parsed = parseFrame(decodeControl(payload!));
+      expect(parsed).toStrictEqual(frame);
+      received.push(...frame.entries);
+      fromSeq = toSeq + 1;
+    }
+    return received;
+  }
+
+  it("including tombstones and times outside the wire's range", async () => {
+    const r = await rig();
+    const writeAt = (mtime: number, path: string) => {
+      r.clock.now = mtime;
+      r.write(path);
+    };
+    writeAt(-5000.7, "old/pre-1970.txt");
+    writeAt(1234.6, "fraction");
+    writeAt(9e15, "far-future");
+    r.clock.now = 1_000_000;
+    await r.scan({ me });
+
+    expect((await r.entry("old/pre-1970.txt")).mtime).toBe(0);
+    expect((await r.entry("fraction")).mtime).toBe(1235);
+    expect((await r.entry("far-future")).mtime).toBe(8.64e15);
+    expect((await r.row("old/pre-1970.txt")).observed!.mtime).toBe((await r.store.stat("old/pre-1970.txt"))!.mtime);
+    expect((await r.scan({ me })).changed).toBe(0);
+    expect(await overWire(r)).toHaveLength(4);
+
+    r.store.userDelete("old");
+    await r.scan({ me });
+    const received = await overWire(r);
+    expect(received.filter((e) => e.deleted).map((e) => e.path).sort()).toEqual(["old", "old/pre-1970.txt"]);
+  });
+
+  it("clamps the mtime a tombstone copies from its row", async () => {
+    const r = await rig();
+    await r.apply("a");
+    const row = await r.row("a");
+    await r.db.commit(F, [{ entry: { ...row.entry, mtime: -1.5 }, observed: row.observed }]);
+    r.store.userDelete("a");
+    await r.scan({ me });
+    expect(await r.entry("a")).toMatchObject({ deleted: true, mtime: 0 });
+  });
+
+  it("skips a file with more chunks than a peer accepts, keeping the version it had", async () => {
+    const r = await rig();
+    limit.chunks = 2;
+    r.store.userWrite("big", new Uint8Array(2 * 1024 * 1024));
+    expect((await r.scan({ me })).skipped).toEqual([]);
+    const before = await r.entry("big");
+    expect(before.chunks).toHaveLength(2);
+
+    r.store.userWrite("big", new Uint8Array(3 * 1024 * 1024));
+    r.store.userWrite("small", "x");
+    expect(await r.scan({ me })).toEqual({ changed: 1, emptied: false, skipped: ["big"] });
+    expect(await r.entry("big")).toEqual(before);
+    expect(await overWire(r)).toHaveLength(2);
+  });
 });

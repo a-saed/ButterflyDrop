@@ -1,7 +1,9 @@
 import type { Entry } from "./types";
 
 const MAX_SEGMENT = 255;
-const MAX_PATH = 1024;
+export const MAX_PATH = 1024;
+// NFC is quadratic on a long run of combining marks; nothing this long normalises to a valid path.
+const MAX_RAW_PATH = 4096;
 const MAX_EXTENSION = 32;
 
 const IGNORED_NAMES = new Set([".DS_Store", "Thumbs.db", "desktop.ini", ".git", "node_modules"]);
@@ -11,6 +13,7 @@ const encoder = new TextEncoder();
 const byteLength = (s: string) => encoder.encode(s).length;
 
 export function normalisePath(raw: string): string | null {
+  if (raw.length > MAX_RAW_PATH) return null;
   // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u001f\u007f\\]|\p{Surrogate}/u.test(raw)) return null;
   const path = raw.normalize("NFC");

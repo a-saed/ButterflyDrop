@@ -1,6 +1,7 @@
 import type { FolderDb, RowChange } from "./folderDb";
-import { hashFile } from "./hasher";
+import { hashFile, TooManyChunksError } from "./hasher";
 import { isIgnored, normalisePath } from "./paths";
+import { MAX_CHUNKS, MAX_TIME } from "./protocol";
 import type { LocalStore } from "./store";
 import type { DeviceId, Entry, LocalRow, Observed } from "./types";
 import { bumpVv } from "./versions";
@@ -31,6 +32,8 @@ type Content = Pick<Entry, "path" | "kind" | "size" | "mtime" | "hash" | "chunks
 
 const isLiveFile = (row: LocalRow) => !row.entry.deleted && row.entry.kind === "file";
 const same = (a: Observed, b: Observed) => a.size === b.size && a.mtime === b.mtime;
+/** What parseFrame accepts; a journaled time outside it would stall every peer at this entry. */
+const wireTime = (ms: number) => Math.min(MAX_TIME, Math.max(0, Math.round(ms) || 0));
 
 async function listStore(store: LocalStore, skipped: string[]): Promise<Map<string, Listed>> {
   const items: Item[] = [];
@@ -64,7 +67,7 @@ async function statAs(store: LocalStore, path: string, kind: "file" | "dir") {
   }
 }
 
-/** null if the store cannot read the file; any other failure propagates. */
+/** null if the store cannot read the file or peers would refuse it; any other failure propagates. */
 async function hashStored(store: LocalStore, path: string) {
   let unreadable = false;
   const fromStore = <T>(p: Promise<T>) =>
@@ -81,12 +84,12 @@ async function hashStored(store: LocalStore, path: string) {
         else controller.enqueue(next.value);
       },
     });
-    return await hashFile(source).catch(async (error: unknown) => {
+    return await hashFile(source, MAX_CHUNKS).catch(async (error: unknown) => {
       await reader.cancel().catch(() => {});
       throw error;
     });
   } catch (error) {
-    if (unreadable) return null;
+    if (unreadable || error instanceof TooManyChunksError) return null;
     throw error;
   }
 }
@@ -199,7 +202,7 @@ export async function scanFolder(folderId: string, d: ScanDeps): Promise<ScanRes
       skipped.push(raw);
       continue;
     }
-    const content: Content = { path, kind: "dir", size: 0, mtime: Math.round(found.mtime), hash: null, chunks: [] };
+    const content: Content = { path, kind: "dir", size: 0, mtime: wireTime(found.mtime), hash: null, chunks: [] };
     await add({ entry: version(content), observed: null });
   }
 
@@ -218,7 +221,7 @@ export async function scanFolder(folderId: string, d: ScanDeps): Promise<ScanRes
     if (row && isLiveFile(row) && row.entry.hash === hashed.hash) {
       await d.db.setObserved(folderId, path, observed);
     } else {
-      const content: Content = { path, kind: "file", mtime: Math.round(after.mtime), ...hashed };
+      const content: Content = { path, kind: "file", mtime: wireTime(after.mtime), ...hashed };
       await add({ entry: version(content), observed });
     }
   }
@@ -227,7 +230,7 @@ export async function scanFolder(folderId: string, d: ScanDeps): Promise<ScanRes
   // Reverse order puts children before their parents.
   for (const path of gone.sort().reverse()) {
     const { kind, mtime } = rows.get(path)!.entry;
-    const content: Content = { path, kind, size: 0, mtime, hash: null, chunks: [] };
+    const content: Content = { path, kind, size: 0, mtime: wireTime(mtime), hash: null, chunks: [] };
     await add({ entry: version(content, deletedAt), observed: null });
   }
 

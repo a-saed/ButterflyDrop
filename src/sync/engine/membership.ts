@@ -15,6 +15,7 @@ function compare(a: Rank, b: Rank): number {
 
 const memberRank = (m: Member): Rank => [m.updatedAt, m.updatedBy, canonicalJson(m)];
 
+/** Both arguments must be the same folderId. */
 export function mergeFolder(mine: SharedFolder, theirs: SharedFolder): SharedFolder {
   const members = new Map<DeviceId, Member>();
   for (const input of [...mine.members, ...theirs.members]) {
