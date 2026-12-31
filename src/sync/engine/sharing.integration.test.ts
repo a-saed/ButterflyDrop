@@ -418,7 +418,9 @@ describe("leaving and removing", () => {
     expect(Date.now() - at).toBeLessThan(2000);
     expect(wiped).not.toHaveBeenCalled();
     await rig.elapse(300);
-    expect(status(rig, 1, F)).toMatchObject({ name: "Photos", state: "attention", attention: "store" });
+    // Nothing is wrong with the folder: it only waits for the old write.
+    expect(status(rig, 1, F)).toMatchObject({ name: "Photos", state: "syncing" });
+    expect(status(rig, 1, F)).not.toHaveProperty("attention");
     release();
     await rig.settle();
     expect(wiped).toHaveBeenCalledTimes(1);

@@ -1,3 +1,5 @@
+// The app has no store for folders yet, so the engine must stay out of its bundle: only its type is used here.
+import type { SyncEngine } from "../engine/engine";
 import type { SyncDb, TrustedDevice } from "./db";
 import {
   createIdentity,
@@ -58,6 +60,8 @@ export interface SyncClientOptions {
   lock?: LockFn;
   /** Defaults to checking `crypto.subtle`, `indexedDB` and `RTCPeerConnection`. */
   isSupported?: () => boolean;
+  /** Adds the folder engine. It is started here; whoever makes it owns what it was given, such as its database. */
+  createEngine?: (id: Identity) => Promise<SyncEngine>;
 }
 
 export const ENGINE_LOCK = "butterfly-sync-engine";
@@ -67,6 +71,9 @@ export const MAX_NAME_LENGTH = 40;
 export const LAST_SEEN_PERSIST_MS = 60_000;
 /** An online device we still can't link to after this long is shown as stalled. */
 export const STALL_AFTER_MS = 20_000;
+
+/** Frames kept per device while the folder engine is being created. */
+const MAX_HELD_FRAMES = 1000;
 
 const IDLE: PairingState = { phase: "idle" };
 
@@ -107,11 +114,14 @@ interface Entry {
   stalled: boolean;
   /** Running speed tests; aborted when the link drops, the device is removed or the client stops. */
   speedTests: Set<AbortController>;
+  /** What the device has said on this link before the folder engine was there. It says most of it only once. */
+  held: ControlFrame[];
 }
 
 /**
- * The sync engine for one tab: identity, server connection, pairing, and one SyncPeer per
- * trusted device. UI reads it through `subscribe`/`getSnapshot` (useSyncExternalStore).
+ * Sync for one tab: identity, server connection, pairing, one SyncPeer per trusted device, and
+ * the folder engine on top of them if `createEngine` is given. UI reads it through
+ * `subscribe`/`getSnapshot` (useSyncExternalStore).
  */
 export class SyncClient {
   private readonly opts: SyncClientOptions;
@@ -130,7 +140,14 @@ export class SyncClient {
   private tick: ReturnType<typeof setInterval> | null = null;
   private started: Promise<void> | null = null;
   private stopped = false;
+  private stopping: Promise<void> = Promise.resolve();
   private releaseLock: (() => void) | null = null;
+  private _engine: SyncEngine | null = null;
+  /** The engine that gets the links and frames: from its creation on, so earlier than `engine`. */
+  private attached: SyncEngine | null = null;
+  private creatingEngine = false;
+  /** Settles once the engine has started, or has failed and is stopped. Never rejects. */
+  private engineBoot: Promise<void> | null = null;
 
   constructor(opts: SyncClientOptions) {
     this.opts = opts;
@@ -145,6 +162,11 @@ export class SyncClient {
     return () => void this.listeners.delete(fn);
   };
 
+  /** Null until it has started, if it could not start, and after `stop`. */
+  get engine(): SyncEngine | null {
+    return this._engine;
+  }
+
   // ── lifecycle ──────────────────────────────────────────────────────────
 
   /** Resolves once the client is ready, or reports "other-tab"/"unsupported". Not restartable after stop(). */
@@ -153,14 +175,18 @@ export class SyncClient {
     return this.started;
   }
 
-  stop(): void {
-    if (this.stopped) return;
-    this.stopped = true;
-    this.teardown();
-    this.changed();
+  /** Everything ends at once; resolves when the folder engine no longer writes to its database and stores. */
+  stop(): Promise<void> {
+    if (!this.stopped) {
+      this.stopped = true;
+      this.teardown();
+      this.changed();
+    }
+    return this.stopping;
   }
 
   private teardown(): void {
+    const engineDone = this.stopEngine(); // while the links are still up
     if (this.tick) clearInterval(this.tick);
     this.tick = null;
     for (const e of this.entries.values()) {
@@ -174,8 +200,11 @@ export class SyncClient {
     this.pairing = null;
     this.signal?.stop();
     this.signal = null;
-    this.releaseLock?.();
+    const release = this.releaseLock;
     this.releaseLock = null;
+    // Another tab's engine must not start on the same files while this one still writes.
+    if (engineDone) this.stopping = engineDone.then(() => release?.());
+    else release?.();
     this.server = "offline";
   }
 
@@ -261,6 +290,67 @@ export class SyncClient {
     this.status = "ready";
     signal.start();
     this.changed();
+    if (this.opts.createEngine) this.engineBoot = this.bootEngine(this.opts.createEngine, identity);
+  }
+
+  // ── folder engine ──────────────────────────────────────────────────────
+
+  /** Nothing else waits for this, and a failure only means that there are no folders. */
+  private async bootEngine(create: (id: Identity) => Promise<SyncEngine>, identity: Identity): Promise<void> {
+    let engine: SyncEngine | null = null;
+    this.creatingEngine = true;
+    try {
+      engine = await create(identity);
+      if (!this.stopped) {
+        this.attachEngine(engine);
+        await engine.start();
+      }
+      if (!this.stopped) {
+        this._engine = engine;
+        return;
+      }
+    } catch (err) {
+      console.error("[sync] the folder engine failed to start", err);
+    }
+    this.creatingEngine = false;
+    this.attached = null;
+    for (const e of this.entries.values()) e.held = [];
+    await engine?.stop().catch((err) => console.error("[sync] the folder engine failed to stop", err));
+  }
+
+  private attachEngine(engine: SyncEngine): void {
+    this.creatingEngine = false;
+    this.attached = engine;
+    for (const e of this.entries.values()) {
+      this.linkEngine(e);
+      for (const f of e.held.splice(0)) engine.onFrame(e.device.deviceId, f);
+    }
+  }
+
+  /** Call when a link has come up: every link has its own channel, so each needs a PeerLink of its own. */
+  private linkEngine({ device, peer }: Entry): void {
+    const { channel } = peer;
+    if (!channel) return;
+    this.attached?.peerUp({
+      peerId: device.deviceId,
+      channel,
+      send: (f) => {
+        if (peer.channel !== channel) throw new Error("Sync link was replaced");
+        peer.sendControl(f);
+      },
+    });
+  }
+
+  /** Null if there is nothing to wait for. */
+  private stopEngine(): Promise<void> | null {
+    if (!this.engineBoot) return null;
+    const engine = this.attached;
+    this._engine = null;
+    this.attached = null;
+    return Promise.all([
+      engine?.stop().catch((err) => console.error("[sync] the folder engine failed to stop", err)),
+      this.engineBoot,
+    ]).then(() => {});
   }
 
   // ── actions ────────────────────────────────────────────────────────────
@@ -364,7 +454,9 @@ export class SyncClient {
       signal,
       createPc: this.opts.createPc,
       onFrame: (f) => this.onFrame(deviceId, f),
-      onChunk: (s, p) => this.entries.get(deviceId)?.receiver.onChunk(s, p),
+      onChunk: (s, p) => {
+        if (!this.entries.get(deviceId)?.receiver.onChunk(s, p)) this.attached?.onChunk(deviceId, s, p);
+      },
     });
     const receiver = new SpeedTestReceiver((f) => peer.sendControl(f));
     const entry: Entry = {
@@ -378,6 +470,7 @@ export class SyncClient {
       stallTimer: null,
       stalled: false,
       speedTests: new Set(),
+      held: [],
     };
     entry.unsub = peer.onChange(() => this.onPeerChange(entry));
     this.entries.set(deviceId, entry);
@@ -403,7 +496,12 @@ export class SyncClient {
     if (!e) return;
     if (e.receiver.onFrame(f)) return;
     if (onSpeedReply(e.peer, f)) return;
-    // Other control frames belong to later milestones (folders); ignored for now.
+    if (this.attached) {
+      this.attached.onFrame(deviceId, f); // frames it doesn't know either are ignored
+    } else if (this.creatingEngine) {
+      if (e.held.length < MAX_HELD_FRAMES) e.held.push(f);
+      else console.error(`[sync] too many frames from ${deviceId} before the folder engine started; dropping ${f.t}`);
+    }
   }
 
   private onPeerChange(e: Entry): void {
@@ -411,9 +509,13 @@ export class SyncClient {
     const connected = e.peer.state === "connected";
     if (connected !== e.wasConnected) {
       e.wasConnected = connected;
-      if (!connected) {
+      if (connected) {
+        this.linkEngine(e);
+      } else {
         e.receiver.reset();
         this.abortSpeedTests(e);
+        e.held = [];
+        this.attached?.peerDown(e.device.deviceId);
       }
       this.touch(e);
     }
@@ -529,6 +631,8 @@ export class SyncClient {
     e.receiver.reset();
     this.clearStall(e);
     e.peer.close();
+    // After the close: the engine ignores this for a channel that is still open.
+    this.attached?.peerDown(e.device.deviceId);
   }
 
   // ── pairing ────────────────────────────────────────────────────────────

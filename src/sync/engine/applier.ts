@@ -105,32 +105,36 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
 
   /** Keeps `loser` as a new file next to its path. Once this returns, the copy is committed. */
   async function keepCopy(loser: Entry, source: AsyncIterable<Uint8Array>): Promise<void> {
-    const path = conflictPath(loser, loser.modifiedBy.slice(0, SHORT_NAME));
-    const row = await d.db.getRow(folderId, path);
-    const found = await d.store.stat(path);
-    const known = isLive(row) && isAsIndexed(row, found);
     const { size, mtime, hash, chunks: refs } = loser;
-    const same = isLiveFile(row) && row.entry.hash === hash;
+    for (let n = 1; ; n++) {
+      const path = conflictPath(loser, loser.modifiedBy.slice(0, SHORT_NAME), n);
+      const row = await d.db.getRow(folderId, path);
+      const found = await d.store.stat(path);
+      const known = isLive(row) && isAsIndexed(row, found);
+      const same = isLiveFile(row) && row.entry.hash === hash;
+      // Most likely an earlier copy of this loser that was edited since.
+      if (known && !same) continue;
 
-    if (!known || !same) {
-      if (isLive(row) && !found) throw new ChangedError(path);
-      const entry: Entry = {
-        path, kind: "file", size, mtime, hash, chunks: refs, vv: {}, modifiedBy: d.me, deleted: false,
-      };
-      let observed: Observed;
-      if (!found) {
-        observed = await writeContent(d.store, entry, source, null);
-      } else if (found.kind === "dir" || (await hashAt(d.store, path)) !== hash) {
-        if (known) throw new StuckError(`something else is stored at ${path}`);
-        throw new ChangedError(path);
-      } else {
-        // The copy a crash cut off before its commit.
-        observed = { size: found.size, mtime: found.mtime };
+      if (!known) {
+        if (isLive(row) && !found) throw new ChangedError(path);
+        const entry: Entry = {
+          path, kind: "file", size, mtime, hash, chunks: refs, vv: {}, modifiedBy: d.me, deleted: false,
+        };
+        let observed: Observed;
+        if (!found) {
+          observed = await writeContent(d.store, entry, source, null);
+        } else if (found.kind === "dir" || (await hashAt(d.store, path)) !== hash) {
+          throw new ChangedError(path);
+        } else {
+          // The copy a crash cut off before its commit.
+          observed = { size: found.size, mtime: found.mtime };
+        }
+        if (same) await d.db.setObserved(folderId, path, observed);
+        else await commit({ entry: { ...entry, vv: bump(row?.entry.vv ?? {}) }, observed });
       }
-      if (same) await d.db.setObserved(folderId, path, observed);
-      else await commit({ entry: { ...entry, vv: bump(row?.entry.vv ?? {}) }, observed });
+      conflicts.add(path);
+      return;
     }
-    conflicts.add(path);
   }
 
   /** A file where a parent of `path` must be moves to its conflict path. */

@@ -29,11 +29,13 @@ const running = new WeakMap<object, Pending>();
 const isU32 = (v: unknown): v is number => Number.isInteger(v) && (v as number) > 0 && (v as number) <= 0xffffffff;
 const validBytes = (v: unknown): v is number => Number.isInteger(v) && (v as number) > 0 && (v as number) <= SPEED_MAX_BYTES;
 
+/**
+ * The top bit is always set: stream 0 carries control frames, and the folder engine's chunk
+ * requests, which share the channel and the reassembler, count up from 1 and stay below 2^31.
+ */
 function randomStreamId(): number {
-  const a = new Uint32Array(1);
-  do crypto.getRandomValues(a);
-  while (a[0] === 0); // stream 0 carries control frames
-  return a[0];
+  const [n] = crypto.getRandomValues(new Uint32Array(1));
+  return (n | 0x80000000) >>> 0;
 }
 
 function chunkBuffer(id: number, len: number): ArrayBuffer {
@@ -129,6 +131,9 @@ export function runSpeedTest(
         ch.send(len === MAX_PAYLOAD ? full : chunkBuffer(id, len)); // throws → rejects
         sent += len;
         onProgress?.(sent);
+        // Folder transfers wait for the same `bufferedamountlow`. Refilling the buffer in one go would
+        // leave them no room for as long as the test runs, so they get a turn after every piece.
+        await Promise.resolve();
       }
       if (!finished) arm("the result");
     };

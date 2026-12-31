@@ -1,3 +1,6 @@
+import "fake-indexeddb/auto";
+import { createHash } from "node:crypto";
+import { nanoid } from "nanoid";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FakeRtcNetwork } from "../testing/fakePeerConnection";
 
@@ -12,8 +15,14 @@ vi.mock("@/lib/webrtc/config", () => ({
 import { SyncHub } from "../../../server/src/sync/hub";
 import { createFakeRtcNetwork } from "../testing/fakePeerConnection";
 import { hubSocketFactory } from "../testing/fakeSocket";
+import { MemoryChunkCache, MemoryStore } from "../testing/memoryStore";
+import { SyncEngine } from "../engine/engine";
+import { openFolderDb, type FolderDb } from "../engine/folderDb";
+import { decodeHeader, KIND_CHUNK } from "../engine/frames";
+import type { Channel } from "./channel";
 import { createMemorySyncDb, type SyncDb } from "./db";
-import { SyncClient, type LockFn, type SyncSnapshot } from "./client";
+import type { Identity } from "./identity";
+import { SyncClient, type LockFn, type SyncClientOptions, type SyncSnapshot } from "./client";
 
 const ORIGIN = "https://drop.example";
 const realImmediate = setImmediate;
@@ -77,7 +86,7 @@ interface Side {
   sockets: ReturnType<typeof hubSocketFactory>;
 }
 
-function makeClient(hub: SyncHub, extra: { db?: SyncDb; lock?: LockFn } = {}): Side {
+function makeClient(hub: SyncHub, extra: Partial<Pick<SyncClientOptions, "db" | "lock" | "createEngine">> = {}): Side {
   const db = extra.db ?? createMemorySyncDb();
   const sockets = hubSocketFactory(hub);
   const client = new SyncClient({
@@ -86,6 +95,7 @@ function makeClient(hub: SyncHub, extra: { db?: SyncDb; lock?: LockFn } = {}): S
     origin: ORIGIN,
     createSocket: sockets,
     lock: extra.lock,
+    createEngine: extra.createEngine,
     isSupported: () => true,
   });
   return { client, db, sockets };
@@ -552,5 +562,408 @@ describe("SyncClient", () => {
     expect(result!.bytes).toBe(2 * 1024 * 1024);
     expect(last).toBe(2 * 1024 * 1024);
     await expect(a.client.runSpeedTest("nobody", 1024)).rejects.toThrow();
+  });
+});
+
+describe("SyncClient with the folder engine", { timeout: 30_000 }, () => {
+  const MiB = 1024 * 1024;
+  let hub: SyncHub;
+  let sides: Side[];
+  let dbs: FolderDb[];
+  const rejections: unknown[] = [];
+  const onRejection = (error: unknown) => void rejections.push(error);
+
+  beforeEach(() => {
+    // As in testing/engineRig.ts: hashing in step with the fake clock, and the real setImmediate for fake-indexeddb.
+    vi.spyOn(crypto.subtle, "digest").mockImplementation(
+      async (_, data) => new Uint8Array(createHash("sha256").update(data as Uint8Array).digest()).buffer,
+    );
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    process.on("unhandledRejection", onRejection);
+    rtc.net = createFakeRtcNetwork({ channelOptions: { bytesPerMs: 2000, latencyMs: 5 } });
+    hub = new SyncHub();
+    sides = [];
+    dbs = [];
+  });
+
+  afterEach(async () => {
+    await run(Promise.all(sides.map((s) => s.client.stop())));
+    for (const db of dbs) db.close();
+    rtc.net = null;
+    process.off("unhandledRejection", onRejection);
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    expect(rejections.splice(0)).toEqual([]);
+  });
+
+  /** Lets time pass in small steps until `cond`. */
+  async function until(cond: () => boolean, maxMs = 120_000): Promise<void> {
+    for (let t = 0; ; t += 5) {
+      for (let i = 0; i < 5; i++) {
+        if (cond()) return;
+        await new Promise<void>((r) => realImmediate(r));
+      }
+      if (t >= maxMs) throw new Error("until: condition not met");
+      await vi.advanceTimersByTimeAsync(5);
+    }
+  }
+  const elapse = (ms: number) => {
+    const end = Date.now() + ms;
+    return until(() => Date.now() >= end, ms + 5);
+  };
+
+  /** Lets time pass while `p` is pending. */
+  const run = async <T>(p: Promise<T>): Promise<T> => {
+    let over = false;
+    const done = () => void (over = true);
+    p.then(done, done);
+    await until(() => over);
+    return p;
+  };
+
+  interface FolderSide extends Side {
+    store(folderId: string): MemoryStore;
+    folders: Promise<FolderDb>;
+    engine: SyncEngine;
+  }
+
+  const plainSide = (extra?: Parameters<typeof makeClient>[1]) => {
+    const s = makeClient(hub, extra);
+    sides.push(s);
+    return s;
+  };
+
+  /** `wrap` gets the engine before the client does. */
+  function folderSide(wrap: (e: SyncEngine) => Promise<SyncEngine> | SyncEngine = (e) => e): FolderSide {
+    const stores = new Map<string, MemoryStore>();
+    const store = (id: string) => {
+      if (!stores.has(id)) stores.set(id, new MemoryStore(Date.now));
+      return stores.get(id)!;
+    };
+    const folders = openFolderDb(nanoid());
+    const side = plainSide({
+      createEngine: async (id: Identity) => {
+        const db = await folders;
+        dbs.push(db);
+        return wrap(
+          new SyncEngine({
+            me: id.deviceId,
+            self: () => ({ name: id.name, publicKey: id.publicKeySpki }),
+            db,
+            cache: new MemoryChunkCache(),
+            openStore: async (folderId) => store(folderId),
+          }),
+        );
+      },
+    });
+    return Object.defineProperty(Object.assign(side, { store, folders }), "engine", {
+      get: () => side.client.engine,
+    }) as FolderSide;
+  }
+
+  const ready = (...ss: FolderSide[]) => settle(() => ss.every((s) => s.engine !== null));
+  const invitee = async (s: Side) => {
+    const id = (await s.db.getIdentity())!;
+    return { deviceId: id.deviceId, name: id.name, publicKey: id.publicKeySpki };
+  };
+  const status = (s: FolderSide, F: string) => s.engine.getSnapshot().find((f) => f.folderId === F);
+  const upToDate = (F: string, ...ss: FolderSide[]) => ss.every((s) => status(s, F)?.state === "up-to-date");
+  const same = (F: string, a: FolderSide, b: FolderSide) =>
+    expect([...b.store(F).files()].sort()).toEqual([...a.store(F).files()].sort());
+
+  /** Paired and linked. */
+  async function folderPair(): Promise<[FolderSide, FolderSide]> {
+    const a = folderSide();
+    const b = folderSide();
+    await startAll(a, b);
+    await ready(a, b);
+    await pair(a, b);
+    await until(() => linked(a, b));
+    return [a, b];
+  }
+
+  /** a's folder, accepted by b. */
+  async function share(a: FolderSide, b: FolderSide, files: Record<string, Uint8Array | string> = {}): Promise<string> {
+    const F = await a.engine.createFolder("Photos");
+    for (const [path, data] of Object.entries(files)) a.store(F).userWrite(path, data);
+    await run(a.engine.scan(F));
+    await a.engine.offerFolder(F, await invitee(b));
+    await until(() => b.engine.listOffers().length > 0);
+    await b.engine.acceptFolder(F);
+    return F;
+  }
+
+  function noise(length: number, seed: number): Uint8Array {
+    let x = seed;
+    return Uint8Array.from({ length }, () => {
+      x ^= x << 13;
+      x ^= x >>> 17;
+      x ^= x << 5;
+      return x >>> 24;
+    });
+  }
+
+  type Sent = { from: Side; kind: number; streamId: number; bytes: number; pieceIndex: number };
+  /** Everything sent over the present link, and over every later one. */
+  function watchLinks(a: Side, b: Side): Sent[] {
+    const sent: Sent[] = [];
+    const [offerer, answerer] = snap(a).self!.deviceId < snap(b).self!.deviceId ? [a, b] : [b, a];
+    const watched = new Set<Channel>();
+    const watch = () => {
+      for (const { channelPair } of rtc.net!.pcs) {
+        channelPair?.forEach((end, i) => {
+          if (watched.has(end)) return;
+          watched.add(end);
+          const send = end.send.bind(end);
+          end.send = (d) => {
+            send(d);
+            const { kind, streamId, pieceIndex } = decodeHeader(d);
+            sent.push({ from: i ? answerer : offerer, kind, streamId, pieceIndex, bytes: d.byteLength });
+          };
+        });
+      }
+    };
+    watch();
+    rtc.net!.onCreate = (pc) => {
+      const create = pc.createDataChannel.bind(pc);
+      pc.createDataChannel = (label) => {
+        const channel = create(label);
+        watch();
+        return channel;
+      };
+    };
+    return sent;
+  }
+  const isFolderData = (m: Sent) => m.kind === KIND_CHUNK && m.streamId < 2 ** 31;
+  const isSpeedData = (m: Sent) => m.kind === KIND_CHUNK && m.streamId >= 2 ** 31;
+  const bytesOf = (sent: Sent[]) => sent.reduce((sum, m) => sum + m.bytes, 0);
+
+  it("two paired clients sync a folder end to end", async () => {
+    const [a, b] = await folderPair();
+    const F = await share(a, b, { "a.txt": "a", "sub/big.bin": noise(3 * MiB, 1) });
+    await until(() => upToDate(F, a, b));
+    same(F, a, b);
+    expect(b.store(F).files().size).toBe(3);
+
+    b.store(F).userWrite("b.txt", "from b");
+    b.store(F).userDelete("a.txt");
+    await run(b.engine.scan(F));
+    await until(() => a.store(F).files().has("b.txt") && !a.store(F).files().has("a.txt"));
+    await until(() => upToDate(F, a, b));
+    same(F, a, b);
+    expect(status(a, F)!.peers).toEqual([{ deviceId: snap(b).self!.deviceId, state: "up-to-date" }]);
+  });
+
+  it("a broken link mid-transfer relinks and finishes", async () => {
+    const [a, b] = await folderPair();
+    const sent = watchLinks(a, b);
+    const F = await share(a, b, { "big.bin": noise(8 * MiB, 2) });
+    await until(() => bytesOf(sent.filter(isFolderData)) > 3 * MiB);
+    const links = rtc.net!.pcs.length;
+    breakCurrentLink();
+    await until(() => !linked(a, b));
+    await until(() => status(b, F)!.peers[0].state === "disconnected", 500);
+    await until(() => linked(a, b));
+    expect(rtc.net!.pcs.length).toBeGreaterThan(links);
+    await until(() => upToDate(F, a, b));
+    same(F, a, b);
+    // What had arrived is not sent again.
+    expect(bytesOf(sent.filter(isFolderData))).toBeLessThan(11 * MiB);
+  });
+
+  it.each(["with", "against"])("a speed test %s a transfer works and corrupts nothing", async (way) => {
+    const [a, b] = await folderPair();
+    const sent = watchLinks(a, b);
+    const F = await share(a, b, { "big.bin": noise(16 * MiB, 3) });
+    await until(() => bytesOf(sent.filter(isFolderData)) > MiB);
+    const [from, to] = way === "with" ? [a, b] : [b, a];
+    let result: { bytes: number } | null = null;
+    void from.client.runSpeedTest(snap(to).self!.deviceId, 6 * MiB).then((r) => (result = r));
+    await until(() => result !== null);
+    expect(result!.bytes).toBe(6 * MiB);
+    // Neither held up the other, from the test's first byte to its last.
+    const during = sent.slice(sent.findIndex(isSpeedData), sent.lastIndexOf(sent.filter(isSpeedData).at(-1)!));
+    expect(bytesOf(during.filter(isFolderData))).toBeGreaterThan(MiB);
+    await until(() => upToDate(F, a, b));
+    same(F, a, b);
+    expect(linked(a, b)).toBe(true);
+    expect(rtc.net!.pcs).toHaveLength(2);
+  });
+
+  it.each(["sender", "receiver"])("removing a device stops its folder traffic (by the %s)", async (by) => {
+    const [a, b] = await folderPair();
+    const sent = watchLinks(a, b);
+    const F = await share(a, b, { "big.bin": noise(8 * MiB, 4) });
+    await until(() => bytesOf(sent.filter(isFolderData)) > 2 * MiB);
+    const [remover, removed] = by === "sender" ? [a, b] : [b, a];
+    await remover.client.removeDevice(snap(removed).self!.deviceId);
+    const after = sent.length;
+    await until(() => [a, b].every((s) => status(s, F)!.peers[0].state === "disconnected"), 1000);
+    a.store(F).userWrite("later.txt", "later");
+    await run(a.engine.scan(F));
+    await elapse(60_000);
+    expect(sent.slice(after)).toEqual([]);
+    expect(b.store(F).files().size).toBe(0);
+    // Trust and membership are separate: the folder still lists the device.
+    const record = await (await remover.folders).getFolder(F);
+    expect(record!.members.every((m) => m.acceptedAt !== undefined && m.removedAt === undefined)).toBe(true);
+  });
+
+  const broken: [string, () => Promise<SyncEngine>][] = [
+    ["createEngine rejects", () => Promise.reject(new Error("no engine"))],
+    ["createEngine throws", () => { throw new Error("no engine"); }],
+    [
+      "start() fails",
+      async () => {
+        const db = await openFolderDb(nanoid());
+        dbs.push(db);
+        db.listFolders = () => Promise.reject(new Error("no folders"));
+        return new SyncEngine({
+          me: "x", self: () => ({ name: "", publicKey: "" }), db, cache: new MemoryChunkCache(),
+          openStore: async () => new MemoryStore(Date.now),
+        });
+      },
+    ],
+  ];
+  it.each(broken)("if %s, everything but folders goes on working", async (_, createEngine) => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const a = plainSide({ createEngine });
+    const b = folderSide();
+    await startAll(a, b);
+    await ready(b);
+    await b.engine.createFolder("Photos");
+    await pair(a, b);
+    await until(() => linked(a, b));
+    expect(snap(a).status).toBe("ready");
+    expect(a.client.engine).toBeNull();
+    expect(errors.mock.calls.map((c) => String(c[0]))).toEqual([expect.stringContaining("folder engine")]);
+    let result: { bytes: number } | null = null;
+    void a.client.runSpeedTest(snap(b).self!.deviceId, MiB).then((r) => (result = r));
+    await until(() => result !== null);
+    await elapse(30_000);
+    expect(linked(a, b)).toBe(true);
+  });
+
+  it("an engine that is slow to come up misses nothing that peers have said", async () => {
+    const [a, b0] = await folderPair();
+    const F = await share(a, b0, { "a.txt": "a" });
+    await until(() => upToDate(F, a, b0));
+    const db = b0.db;
+    const stopped = b0.client.stop();
+    await until(() => !linked(a, b0));
+    await stopped;
+
+    let create = () => {};
+    const created = new Promise<void>((r) => (create = r));
+    const folders = await b0.folders;
+    const b = plainSide({
+      db,
+      createEngine: async (id) => {
+        await created;
+        return new SyncEngine({
+          me: id.deviceId, self: () => ({ name: id.name, publicKey: id.publicKeySpki }), db: folders,
+          cache: new MemoryChunkCache(), openStore: async (folderId) => b0.store(folderId),
+        });
+      },
+    });
+    a.store(F).userWrite("b.txt", "b");
+    await run(a.engine.scan(F));
+    // Told on this link only, and only once.
+    const G = await a.engine.createFolder("Offered");
+    await a.engine.offerFolder(G, await invitee(b));
+    await startAll(b);
+    await until(() => linked(a, b));
+    await elapse(5000);
+    expect(b.client.engine).toBeNull();
+    create();
+    await until(() => b.client.engine?.listOffers().length === 1);
+    await until(() => b0.store(F).files().has("b.txt"));
+    expect(rtc.net!.pcs).toHaveLength(4);
+  });
+
+  it("stop() ends the engine first, holds the lock until it has finished, and can be called twice", async () => {
+    const lock = fakeLocks();
+    const order: string[] = [];
+    let finish = () => {};
+    const finished = new Promise<void>((r) => (finish = r));
+    const fake = {
+      start: async () => {},
+      stop: vi.fn(() => {
+        order.push(linkOpen() ? "engine, link open" : "engine, link closed");
+        return finished;
+      }),
+      peerUp: vi.fn(),
+      peerDown: vi.fn(),
+      onFrame: () => true,
+      onChunk: () => false,
+    };
+    const linkOpen = () => rtc.net!.pcs.some((p) => p.channelPair?.[0].readyState === "open");
+    const a = plainSide({ lock, createEngine: async () => fake as unknown as SyncEngine });
+    const b = plainSide();
+    const next = plainSide({ lock });
+    await startAll(a, b);
+    await pair(a, b);
+    await until(() => linked(a, b));
+    expect(a.client.engine).toBe(fake);
+    await next.client.start();
+    let stops = 0;
+    void a.client.stop().then(() => stops++);
+    void a.client.stop().then(() => stops++);
+    expect(order).toEqual(["engine, link open"]);
+    expect(a.client.engine).toBeNull();
+    await elapse(100);
+    expect(linkOpen()).toBe(false);
+    expect(stops).toBe(0);
+    expect(snap(next).status).toBe("other-tab");
+    finish();
+    await until(() => stops === 2 && snap(next).status === "ready");
+    expect(fake.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["created", "started"])("stop() while the engine is being %s leaves nothing running", async (when) => {
+    let go = () => {};
+    const gate = new Promise<void>((r) => (go = r));
+    let engine: SyncEngine | undefined;
+    const a = folderSide(async (e) => {
+      engine = e;
+      if (when === "created") await gate;
+      else {
+        const list = dbs.at(-1)!.listFolders;
+        dbs.at(-1)!.listFolders = async () => {
+          await gate;
+          return list();
+        };
+      }
+      return e;
+    });
+    await startAll(a);
+    await until(() => engine !== undefined);
+    await elapse(20);
+    const start = vi.spyOn(engine!, "start");
+    let over = false;
+    void a.client.stop().then(() => (over = true));
+    await elapse(100);
+    expect(over).toBe(false);
+    go();
+    await until(() => over);
+    expect(a.client.engine).toBeNull();
+    expect(start).not.toHaveBeenCalled();
+    await expect(engine!.createFolder("x").then((F) => engine!.scan(F))).rejects.toThrow();
+  });
+
+  it("a link's send fails once the link has been replaced", async () => {
+    const [a, b] = await folderPair();
+    const up = vi.spyOn(a.engine, "peerUp");
+    breakCurrentLink();
+    await until(() => !linked(a, b));
+    await until(() => linked(a, b));
+    breakCurrentLink();
+    await until(() => !linked(a, b));
+    await until(() => linked(a, b));
+    expect(up).toHaveBeenCalledTimes(2);
+    const [[old], [current]] = up.mock.calls;
+    expect(old.channel).not.toBe(current.channel);
+    expect(() => old.send({ t: "HELLO", protocol: 2, folders: [] })).toThrow();
+    expect(() => current.send({ t: "HELLO", protocol: 2, folders: [] })).not.toThrow();
   });
 });

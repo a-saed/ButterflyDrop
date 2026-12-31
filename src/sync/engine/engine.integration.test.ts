@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { randomB64url } from "../core/encoding";
 import { createFakeChannelPair } from "../testing/fakeChannelPair";
-import { makeRig, requestedBy, setupRigs, type Rig } from "../testing/engineRig";
-import type { FolderStatus } from "./engine";
+import { makeRig, requestedBy, rigIdentity, setupRigs, type Rig } from "../testing/engineRig";
+import { SyncEngine, type FolderStatus } from "./engine";
 import type { EngineFrame } from "./protocol";
 import type { Entry, Member } from "./types";
 
@@ -1118,5 +1118,165 @@ describe("review findings", () => {
     rig.connect(0, 1);
     await rig.settle();
     rig.expectConverged(F);
+  });
+});
+
+describe("starting and stopping", () => {
+  /** Device 1 of a synced pair gets a new engine that has not started, with a link to device 0. */
+  async function unstarted() {
+    const { rig, F, stores } = await syncedFolder(2, { "a.txt": "a" });
+    const [a, b] = rig.devices;
+    rig.disconnect(0, 1);
+    await rig.run(b.engine.stop());
+    stores[0].userWrite("b.txt", "b");
+    await rig.run(a.engine.scan(F));
+    b.engine = new SyncEngine({
+      me: b.id, self: () => ({ name: "Device 1", publicKey: b.publicKey }), db: b.db, cache: b.cache,
+      openStore: async (id) => b.store(id), now: Date.now,
+    });
+    rig.connect(0, 1);
+    await rig.settle();
+    return { rig, F, stores, a, b };
+  }
+
+  it("a start that failed can be tried again, on the same links", async () => {
+    const { rig, F, b } = await unstarted();
+    const list = vi.spyOn(b.db, "listFolders").mockRejectedValueOnce(new Error("no"));
+    await expect(rig.run(b.engine.start())).rejects.toThrow("no");
+    expect(list).toHaveBeenCalledTimes(1);
+    await expect(rig.run(b.engine.renameFolder(F, "x"))).rejects.toThrow("not running");
+    await rig.run(b.engine.start());
+    await rig.settle();
+    rig.expectConverged(F);
+    allUpToDate(rig, F);
+  });
+
+  it("a start that failed half-way leaves nothing running and can be tried again", async () => {
+    const { rig, F, stores, a, b } = await unstarted();
+    const gone = rigIdentity(2);
+    const at = Date.now();
+    const former: Member = {
+      deviceId: gone.id, name: "Gone", publicKey: gone.publicKey, addedBy: a.id, addedAt: at, acceptedAt: at,
+      removedAt: at, updatedAt: at, updatedBy: a.id,
+    };
+    await rig.run(b.db.updateFolder(F, (f) => ({ ...f!, members: [...f!.members, former] })));
+    // The folder has started by the time its former members are looked at.
+    vi.spyOn(b.db, "getCursor").mockRejectedValueOnce(new Error("no"));
+    await expect(rig.run(b.engine.start())).rejects.toThrow("no");
+    await rig.settle();
+    expect(b.engine.getSnapshot()).toEqual([]);
+    expect(stores[1].files().has("b.txt")).toBe(false);
+    await rig.run(b.engine.start());
+    await rig.settle();
+    rig.expectConverged(F);
+    allUpToDate(rig, F);
+  });
+
+  it("starting twice is one start, and stopping twice one stop", async () => {
+    const { rig, F, b } = await unstarted();
+    const folders = gate(b.db, "listFolders");
+    const done: string[] = [];
+    const starts = ["first", "second"].map((which) => b.engine.start().then(() => done.push(which)));
+    await rig.elapse(100);
+    expect(done).toEqual([]);
+    expect(folders.calls).toHaveLength(1);
+    folders.open();
+    await rig.run(Promise.all(starts));
+    await rig.settle();
+    rig.expectConverged(F);
+
+    const writes = gate(b.db, "updateFolder");
+    const renamed = b.engine.renameFolder(F, "New");
+    await rig.until(() => writes.calls.length > 0);
+    const stopped: string[] = [];
+    const stops = ["first", "second"].map((which) => b.engine.stop().then(() => stopped.push(which)));
+    await rig.elapse(100);
+    expect(stopped).toEqual([]);
+    writes.open();
+    await rig.run(Promise.all([renamed, ...stops]));
+  });
+
+  it("a stop during the start starts nothing", async () => {
+    const { rig, stores, b } = await unstarted();
+    const folders = gate(b.db, "listFolders");
+    const start = b.engine.start();
+    await rig.until(() => folders.calls.length > 0);
+    const stop = b.engine.stop();
+    folders.open();
+    await rig.run(Promise.all([start, stop]));
+    await rig.settle();
+    expect(b.engine.getSnapshot()).toEqual([]);
+    expect(stores[1].files().has("b.txt")).toBe(false);
+    await rig.run(b.engine.start());
+    expect(b.engine.getSnapshot()).toEqual([]);
+  });
+});
+
+describe("found by the random test", () => {
+  /** Device 1 lacks a.txt, which device 0 has offered and then refused, as it could not read it. */
+  async function refused() {
+    const { rig, F, stores } = await sharedFolder(2);
+    stores[0].userWrite("a.txt", "a");
+    const read = vi.spyOn(stores[0], "readRange").mockRejectedValue(new Error("busy"));
+    rig.connect(0, 1);
+    await rig.settle();
+    expect(status(rig, 1, F)).toMatchObject({ state: "attention", attention: "errors" });
+    read.mockRestore();
+    return { rig, F };
+  }
+
+  it("a refused chunk is asked for again although the folder was left and joined again on the same link", async () => {
+    const { rig, F } = await refused();
+    const { engine } = rig.devices[1];
+    await rig.run(engine.leaveFolder(F));
+    await rig.settle();
+    const { id, publicKey } = rig.devices[1];
+    await rig.run(rig.devices[0].engine.offerFolder(F, { deviceId: id, name: "Device 1", publicKey }));
+    await rig.settle();
+    await rig.run(engine.acceptFolder(F));
+    await rig.elapse(65_000);
+    rig.expectConverged(F);
+    allUpToDate(rig, F);
+  });
+
+  it("a refused chunk is asked for again although the clock was set back meanwhile", async () => {
+    const { rig, F } = await refused();
+    rig.devices[1].clockAhead = -10 * 60_000;
+    await rig.elapse(65_000);
+    rig.expectConverged(F);
+    allUpToDate(rig, F);
+  });
+
+  it("a version that loses again is kept although its first conflict copy was edited", async () => {
+    const { rig, F, stores, scan } = await syncedFolder(2, { "b.txt": "b" });
+    const write = async (i: number, data: string) => {
+      stores[i].userWrite("a.txt", data);
+      await rig.elapse(1_000);
+      await scan(i);
+    };
+    rig.disconnect(0, 1);
+    await write(0, "old");
+    const restore = stores[0].wipe();
+    restore();
+    await write(1, "new");
+    rig.connect(0, 1);
+    await rig.settle();
+    const copy = [...stores[0].files().keys()].find((p) => p.includes("(conflict "))!;
+    stores[1].userWrite(copy, "edited");
+    await scan(1);
+    await rig.settle();
+    rig.expectConverged(F);
+
+    rig.disconnect(0, 1);
+    stores[0].userDelete("a.txt");
+    restore();
+    await scan(0);
+    await write(1, "newer");
+    rig.connect(0, 1);
+    await rig.settle();
+    rig.expectConverged(F);
+    allUpToDate(rig, F);
+    const texts = [...stores[1].files().keys()].map((p) => new TextDecoder().decode(stores[1].userRead(p)));
+    expect(texts.sort()).toEqual(["b", "edited", "newer", "old"]);
   });
 });

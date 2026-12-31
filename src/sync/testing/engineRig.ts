@@ -25,8 +25,10 @@ export interface RigDevice {
   engine: SyncEngine;
   db: FolderDb;
   cache: MemoryChunkCache;
-  /** How far the engine's clock is ahead. */
+  /** How far the device's clock is ahead: the engine's, and the one its files are dated by. */
   clockAhead: number;
+  /** Gets every database that a restart opens, before the engine does. */
+  onDbOpen: ((db: FolderDb) => void) | undefined;
   /** Runs before a folder's store is opened: may reject, or take its time. */
   beforeOpen: ((folderId: string) => Promise<void>) | undefined;
   store(folderId: string): MemoryStore;
@@ -206,6 +208,7 @@ export async function makeRig(n: number, o: FakeChannelPairOptions = {}): Promis
     const stores = new Map<string, MemoryStore>();
     const start = async (db: FolderDb) => {
       device.db = db;
+      device.onDbOpen?.(db);
       device.engine = new SyncEngine({
         me: id,
         self: () => ({ name: `Device ${index}`, publicKey }),
@@ -226,10 +229,11 @@ export async function makeRig(n: number, o: FakeChannelPairOptions = {}): Promis
       db: undefined!,
       cache: new MemoryChunkCache(),
       clockAhead: 0,
+      onDbOpen: undefined,
       beforeOpen: undefined,
       store: (folderId) => {
         let store = stores.get(folderId);
-        if (!store) stores.set(folderId, (store = new MemoryStore(now)));
+        if (!store) stores.set(folderId, (store = new MemoryStore(() => now() + device.clockAhead)));
         return store;
       },
       restart: async () => {

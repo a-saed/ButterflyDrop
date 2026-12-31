@@ -2,9 +2,12 @@ import { createHash } from "node:crypto";
 import { ChangedError, NotEmptyError, NotFoundError, type ChunkCache, type LocalStore } from "../engine/store";
 import type { Hash, Observed } from "../engine/types";
 
-type Node = { kind: "dir"; mtime: number } | { kind: "file"; mtime: number; data: Uint8Array };
+type Node = { kind: "dir"; mtime: number } | { kind: "file"; mtime: number; data: Uint8Array; sha256?: string };
 
 const encoder = new TextEncoder();
+/** Kept, as nobody changes `data` in place. */
+const hashOf = (node: Extract<Node, { kind: "file" }>) =>
+  (node.sha256 ??= createHash("sha256").update(node.data).digest("hex"));
 const sizeOf = (node: Node) => (node.kind === "file" ? node.data.length : 0);
 
 function ancestors(path: string): string[] {
@@ -98,14 +101,42 @@ export class MemoryStore implements LocalStore {
     for (const p of [path, ...this.below(path)]) this.nodes.delete(p);
   }
 
+  /** A file, or a dir with everything in it. */
+  userMove(from: string, to: string): void {
+    if (!this.nodes.has(from)) throw new NotFoundError(from);
+    if (this.nodes.has(to) || to.startsWith(`${from}/`)) throw new Error(`can't move ${from} to ${to}`);
+    this.checkParents(to);
+    const parent = ancestors(to).at(-1);
+    if (parent !== undefined) this.makeDirs(parent);
+    for (const path of [from, ...this.below(from)].sort()) {
+      const node = this.nodes.get(path)!;
+      const target = to + path.slice(from.length);
+      if (node.kind === "dir") this.makeDirs(target);
+      else this.put(target, node.data);
+    }
+    this.userDelete(from);
+  }
+
+  userRead(path: string): Uint8Array {
+    return this.fileData(path);
+  }
+
+  /** The folder's disk is gone. Call the result to bring back what was on it. */
+  wipe(): () => void {
+    const before = [...this.nodes];
+    this.nodes.clear();
+    return () => {
+      for (const [path, node] of before) {
+        if (this.nodes.has(path)) continue;
+        this.checkParents(path);
+        this.nodes.set(path, node);
+      }
+    };
+  }
+
   /** path → sha-256 hex of the content; dirs → "dir". */
   files(): Map<string, string> {
-    return new Map(
-      [...this.nodes].map(([path, node]) => [
-        path,
-        node.kind === "dir" ? "dir" : createHash("sha256").update(node.data).digest("hex"),
-      ]),
-    );
+    return new Map([...this.nodes].map(([path, node]) => [path, node.kind === "dir" ? "dir" : hashOf(node)]));
   }
 
   private fileData(path: string): Uint8Array {

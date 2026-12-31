@@ -57,8 +57,8 @@ export class SyncEngine {
   private readonly sessions = new Map<DeviceId, PeerSession>();
   private readonly reloads = new Lane();
   private readonly sharing: Sharing;
-  /** Active folders without a runner. `failed`: a reload could not start them. */
-  private readonly notStarted = new Map<string, { record: FolderRecord; failed: boolean }>();
+  /** Active folders without a runner, and why, once a reload has looked at them. */
+  private readonly notStarted = new Map<string, { record: FolderRecord; why?: "failed" | "old runner" }>();
   private readonly offered = new Map<string, FolderRecord>();
   /** `start` has read the folders. */
   private started = false;
@@ -66,6 +66,8 @@ export class SyncEngine {
   private readonly endingSessions = new Set<Promise<void>>();
   private readonly endingRunners = new Map<string, Promise<void>>();
   private state: "new" | "running" | "stopped" = "new";
+  private starting: Promise<void> | undefined;
+  private stopping: Promise<void> | undefined;
 
   private storageTimer: ReturnType<typeof setTimeout> | undefined;
   private snapshot: FolderStatus[] = [];
@@ -84,31 +86,55 @@ export class SyncEngine {
       me: o.me,
       now: this.now,
       db: o.db,
-      isRunning: () => this.state === "running",
+      isRunning: () => this.isRunning(),
       write: (folderId, fn) => this.writeFolder(folderId, fn),
       reload: () => this.reloadFolders(),
       sessions: this.sessions,
     });
   }
 
-  async start(): Promise<void> {
-    if (this.state !== "new") return;
+  /** If it fails, nothing is running, and it can be called again. */
+  start(): Promise<void> {
+    if (this.state === "stopped") return Promise.resolve();
+    if (this.state === "new") this.starting = this.startNow();
+    return this.starting!;
+  }
+
+  private async startNow(): Promise<void> {
     this.state = "running";
     try {
       await this.reloadFolders();
-    } finally {
-      this.started = true;
-      for (const session of this.sessions.values()) {
-        this.greet(session);
-        session.releaseHeld();
-      }
-      this.publish();
+    } catch (error) {
+      if (this.isRunning()) this.undoStart();
+      throw error;
     }
+    if (!this.isRunning()) return;
+    this.started = true;
+    for (const session of this.sessions.values()) {
+      this.greet(session);
+      session.releaseHeld();
+    }
+    this.publish();
+  }
+
+  private undoStart(): void {
+    for (const runner of [...this.runners.values()]) this.endRunner(runner);
+    this.notStarted.clear();
+    this.offered.clear();
+    this.setOffers();
+    // Peers that have heard of a folder already must take note when it is announced again.
+    this.announce();
+    this.state = "new";
+    this.publish();
   }
 
   /** Resolves when nothing writes to the database or the stores any more. */
-  async stop(): Promise<void> {
-    if (this.state === "stopped") return;
+  stop(): Promise<void> {
+    this.stopping ??= this.stopNow();
+    return this.stopping;
+  }
+
+  private async stopNow(): Promise<void> {
     this.state = "stopped";
     for (const session of [...this.sessions.values()]) session.close();
     await Promise.all([
@@ -121,6 +147,10 @@ export class SyncEngine {
     clearTimeout(this.storageTimer);
     this.storageTimer = undefined;
     this.publish();
+  }
+
+  private isRunning(): boolean {
+    return this.state === "running";
   }
 
   /** The link's channel must be open. */
@@ -281,7 +311,9 @@ export class SyncEngine {
           if (this.state !== "running") return;
         }
       } finally {
-        for (const waiting of this.notStarted.values()) waiting.failed = true;
+        for (const [folderId, waiting] of this.notStarted) {
+          waiting.why = this.endingRunners.has(folderId) ? "old runner" : "failed";
+        }
         this.setOffers();
         this.announce();
         this.changed();
@@ -309,7 +341,7 @@ export class SyncEngine {
     if (goesOn) runner.setRecord(record);
     else if (runner) this.endRunner(runner);
 
-    if (this.isActive(record) && !goesOn) this.notStarted.set(folderId, { record, failed: false });
+    if (this.isActive(record) && !goesOn) this.notStarted.set(folderId, { record });
     else this.notStarted.delete(folderId);
     if (record.status === "offered") this.offered.set(folderId, record);
     else this.offered.delete(folderId);
@@ -444,7 +476,9 @@ export class SyncEngine {
     this.snapshotTimer = undefined;
     this.snapshotAt = this.now();
     const next = [...this.runners.values()].map((r) => r.status());
-    for (const { record, failed } of this.notStarted.values()) if (failed) next.push(notStartedStatus(record, this.o.me));
+    for (const { record, why } of this.notStarted.values()) {
+      if (why) next.push(notStartedStatus(record, this.o.me, why === "failed"));
+    }
     // The rate falls without any event.
     if (next.some((f) => f.bytesPerSec > 0)) this.changed();
     const json = JSON.stringify(next);

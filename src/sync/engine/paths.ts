@@ -41,7 +41,8 @@ function truncate(s: string, maxBytes: number): string {
 }
 
 // Every device must derive the same path from the same loser, so only replicated values go in.
-export function conflictPath(x: Entry, shortName: string): string {
+// `n` counts up while the path is taken by something else.
+export function conflictPath(x: Entry, shortName: string, n = 1): string {
   const slash = x.path.lastIndexOf("/");
   let dir = x.path.slice(0, slash + 1);
   const name = x.path.slice(slash + 1);
@@ -49,7 +50,7 @@ export function conflictPath(x: Entry, shortName: string): string {
   const cut = dot > 0 && byteLength(name.slice(dot)) <= MAX_EXTENSION ? dot : name.length;
 
   const when = new Date(x.mtime).toISOString().slice(0, 16).replace("T", " ").replace(":", "-");
-  const tail = ` (conflict ${shortName} ${when} ${(x.hash ?? "").slice(0, 6)})${name.slice(cut)}`;
+  const tail = ` (conflict ${shortName} ${when} ${(x.hash ?? "").slice(0, 6)}${n > 1 ? ` ${n}` : ""})${name.slice(cut)}`;
 
   if (byteLength(dir) + byteLength(tail) > MAX_PATH) dir = "";
   const room = Math.min(MAX_SEGMENT, MAX_PATH - byteLength(dir)) - byteLength(tail);

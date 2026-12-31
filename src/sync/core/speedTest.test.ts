@@ -110,6 +110,25 @@ describe("speed test", () => {
     expect((await again).bytes).toBe(65_520 * 2 + 7);
   });
 
+  it("its stream ids never meet those of the folder engine, which stay below 2^31", async () => {
+    for (let i = 0; i < 40; i++) {
+      const ids: unknown[] = [];
+      const { peer } = setup();
+      await vi.advanceTimersByTimeAsync(0);
+      const send = peer.sendControl;
+      peer.sendControl = (f) => {
+        ids.push(f.id);
+        send(f);
+      };
+      const p = runSpeedTest(peer, 1024);
+      await vi.advanceTimersByTimeAsync(10);
+      await p;
+      expect(ids).toEqual([expect.any(Number)]);
+      expect(ids[0]).toBeGreaterThanOrEqual(2 ** 31);
+      expect(ids[0]).toBeLessThan(2 ** 32);
+    }
+  });
+
   it("rejects when the link is not open", async () => {
     await expect(runSpeedTest({ channel: null, sendControl: () => {} }, MiB)).rejects.toThrow();
   });

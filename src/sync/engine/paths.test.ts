@@ -55,6 +55,13 @@ describe("conflictPath", () => {
     expect(conflictPath(file(".env"), "k3Jx9a")).toMatch(/^\.env \(conflict /);
     expect(conflictPath(file("a/Makefile"), "k3Jx9a")).toBe("a/Makefile (conflict k3Jx9a 2026-12-30 20-05 Ab3dEf)");
   });
+  it("gives every further copy of the same loser its own name, also when there is no room for it", () => {
+    expect(conflictPath(file("a.txt"), "k3Jx9a", 1)).toBe(conflictPath(file("a.txt"), "k3Jx9a"));
+    expect(conflictPath(file("a.txt"), "k3Jx9a", 2)).toBe("a (conflict k3Jx9a 2026-12-30 20-05 Ab3dEf 2).txt");
+    const long = [1, 2, 3].map((n) => conflictPath(file(`${"x".repeat(251)}.txt`), "k3Jx9a", n));
+    long.forEach(valid);
+    expect(new Set(long).size).toBe(3);
+  });
   it("treats an extension over 32 bytes as part of the stem", () => {
     const name = `a.${"e".repeat(40)}`;
     expect(conflictPath(file(name), "k3Jx9a")).toBe(`${name} (conflict k3Jx9a 2026-12-30 20-05 Ab3dEf)`);

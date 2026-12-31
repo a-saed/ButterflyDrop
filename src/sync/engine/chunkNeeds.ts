@@ -1,5 +1,5 @@
 import type { ApplyResult } from "./applier";
-import { FAILURE_MEMORY_MS, type ChunkFailure } from "./transfer";
+import { FAILURE_MEMORY_MS, isFailureOver, type ChunkFailure } from "./transfer";
 import type { ChunkRef, DeviceId, Hash, PendingRow } from "./types";
 
 const RATE_WINDOW_MS = 2000;
@@ -136,7 +136,7 @@ export class ChunkNeeds {
     const now = this.now();
     // The downloader has forgotten these too by now.
     for (const byPeer of this.failures.values()) {
-      for (const f of byPeer.values()) if (now - f.at >= FAILURE_MEMORY_MS) f.at = now;
+      for (const f of byPeer.values()) if (isFailureOver(f.at, now)) f.at = now;
     }
     this.scheduleRetry();
   }

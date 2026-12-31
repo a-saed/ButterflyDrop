@@ -11,6 +11,8 @@ const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
 const STUCK_MS = 60_000;
 /** How long a failed chunk is not requested again, however often it is wanted. */
 export const FAILURE_MEMORY_MS = 60_000;
+/** Whether a chunk that failed at `at` may be requested again. A wall clock may have been set back since. */
+export const isFailureOver = (at: number, now: number) => now < at || now - at >= FAILURE_MEMORY_MS;
 const MAX_QUEUED = 64;
 const HIGH_WATER = 1024 * 1024;
 const LOW_WATER = 256 * 1024;
@@ -105,7 +107,7 @@ export class Downloader {
     if (this.closed) return;
     // Wanting nothing is no reason to go on with the other folders' chunks.
     if (chunks.length) this.storageFailed = false;
-    this.dropExpiredFailures();
+    this.dropFailures(folderId, new Set(chunks.map((c) => c.hash)));
     const failed = this.failed.get(folderId);
     const wishes = new Map<Hash, ChunkRef>();
     for (const ref of chunks) if (!failed?.has(ref.hash)) wishes.set(ref.hash, ref);
@@ -156,11 +158,17 @@ export class Downloader {
     this.watch();
   }
 
-  private dropExpiredFailures(): void {
+  /**
+   * Those that are over, and those of chunks that `folderId` no longer wants: if it wants one again, for instance
+   * after it was left and joined again, it knows nothing of the failure and would never ask a second time.
+   */
+  private dropFailures(folderId: string, wanted: ReadonlySet<Hash>): void {
     const now = this.o.now();
-    for (const [folderId, failed] of this.failed) {
-      for (const [hash, at] of failed) if (now - at >= FAILURE_MEMORY_MS) failed.delete(hash);
-      if (!failed.size) this.failed.delete(folderId);
+    for (const [id, failed] of this.failed) {
+      for (const [hash, at] of failed) {
+        if (isFailureOver(at, now) || (id === folderId && !wanted.has(hash))) failed.delete(hash);
+      }
+      if (!failed.size) this.failed.delete(id);
     }
   }
 

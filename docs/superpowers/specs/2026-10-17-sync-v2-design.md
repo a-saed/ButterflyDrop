@@ -1,6 +1,6 @@
 # Butterfly Sync v2 — Design
 
-Status: approved · Date: 2026-10-17, amended 2026-12-26 (sync anywhere via TURN fallback; Render hosting; reuse of newer app pieces) · Supersedes `BDP_PROTOCOL.md` and `BDP_IMPLEMENTATION.md`
+Status: approved · Date: 2026-10-17, amended 2026-12-26 (sync anywhere via TURN fallback; Render hosting; reuse of newer app pieces) and 2026-12-31 (§4 and §6 as the engine was built) · Supersedes `BDP_PROTOCOL.md` and `BDP_IMPLEMENTATION.md`
 
 ---
 
@@ -72,8 +72,10 @@ Three nouns. Everything else derives from them.
 Membership rules (my call):
 - A device becomes a member only after it **accepts** an offer (§6.7 `FOLDER_OFFER`). Until then nothing about the folder is downloaded.
 - Any member may offer the folder to a device **it** trusts. Sync of a folder between two devices happens only if those two devices trust each other pairwise; a member that is not paired with you shows in the folder's member list with a "Pair" shortcut and no data flows until you pair. Trust is therefore never transitive.
-- Folder metadata (`name`, `members`) is replicated between members as last-writer-wins per field, ordered by `(updatedAt, deviceId)`. `members` is a set of `{deviceId, name, publicKey, addedBy, addedAt, removedAt?}`; removal is a tombstone. A removed device, or one that revokes trust, keeps its local copy, stops syncing, and sees "No longer shared with this device".
+- Folder metadata is replicated between members. The name is last-writer-wins on `(nameUpdatedAt, nameUpdatedBy)`, and **each member record on its own** `(updatedAt, updatedBy)`, so two invitations made at once both survive. `members` is a set of `{deviceId, name, publicKey, addedBy, addedAt, acceptedAt?, removedAt?, updatedAt, updatedBy}`; removal is a tombstone. (Amended 2026-12-31.) A removed device, or one that revokes trust, keeps its local copy, stops syncing, and sees "No longer shared with this device".
 - Offers and metadata travel only over DataChannels between members; an offer to C can be delivered by any member that is online with C and has C in `members` with no `acceptedAt`. Pending offers are persisted on the receiving side.
+- **Who may say what** (added 2026-12-31). An active member's word counts for the name and for everyone else. Whether a device has accepted or left is its own to say; about us, others can only invite or remove. An invited device can only accept or leave, a removed or unknown one can say nothing, except that a valid offer reaches a device that is not active. An acceptance never undoes the removal of the same invitation; a new invitation has a new `addedAt`. An offer from a device we know as removed is ignored, unless we have left the folder and the offer shows a newer invitation of that device.
+- A removed device is told only its own record. A device that leaves keeps its files, deletes its index and gets a new `epoch` (§6.1) if it joins again.
 
 Pairs, sessions and relays from the old design no longer exist as concepts.
 
@@ -131,32 +133,36 @@ interface Entry {                       // replicated
 
 interface LocalEntryState {             // local only, keyed by (folderId, path)
   localSeq: number;        // this device's journal position for the current entry
+  contentSeq: number;      // the localSeq at which the stored content was last written or scanned here (§6.6)
   observed: { size: number; mtime: number } | null;  // what the local store reported the last time we wrote or scanned this path
   sourceObserved?: { size: number; mtime: number };  // dropped-source placement only (§7)
-  state: 'applied' | 'pending' | 'error';
-  error?: string;
 }
 ```
 
-Every write of a replicated entry to the local index, whether caused by a local change or by applying a remote entry, assigns it a fresh `localSeq` from a per-folder monotonic counter. The index therefore doubles as a **journal**: "everything with `localSeq > N`" is exactly what a peer that last saw position N still needs, including entries this device learned from third devices. Only **applied** entries are journaled; an entry whose bytes are still being fetched sits in a persisted `pending` table (per folder, per path, with the peer it came from) and is not visible to other peers until applied, so a third device is never told about content this device cannot serve.
+(Amended 2026-12-31: there is no `state` here; a received entry waits in `pending` with its `error`, if any.)
 
-Peers store a cursor per `(folderId, peerDeviceId)`: `receivedUpTo`. The cursor advances only when a contiguous `INDEX` batch (`fromSeq === cursor + 1`) has been durably written to `pending`/index; see §6.7 rule 9.
+Every write of a replicated entry to the local index, whether caused by a local change or by applying a remote entry, assigns it a fresh `localSeq` from a per-folder monotonic counter. The index therefore doubles as a **journal**: "everything with `localSeq > N`" is exactly what a peer that last saw position N still needs, including entries this device learned from third devices. Only **applied** entries are journaled; an entry whose bytes are still being fetched sits in a persisted `pending` table (keyed by folder, peer and path, as the same file may be on offer from two peers) and is not visible to other peers until applied, so a third device is never told about content this device cannot serve.
 
-This replaces the Merkle tree and `indexId`. First contact asks from 0; every later connection asks from the cursor. Correctness does not depend on both sides agreeing about history; it depends only on the local counter being monotonic, which IndexedDB transactions guarantee.
+Each journal has a random `epoch`, renewed when the index is deleted. Peers store a cursor per `(folderId, peerDeviceId)`: `{epoch, receivedUpTo}`; another epoch resets it to 0. (Amended 2026-12-31: after leaving and joining again a journal starts at 1, and an old cursor would skip everything.) The cursor advances only when a contiguous `INDEX` batch (`fromSeq === cursor + 1`) has been durably written to `pending`/index; see §6.7 rule 9.
+
+This replaces the Merkle tree and `indexId`. First contact asks from 0; every later connection asks from the cursor. Correctness does not depend on both sides agreeing about history; it depends only on the local counter being monotonic within an epoch, which IndexedDB transactions guarantee. Transactions that add to the journal, take in a batch or move a cursor use `durability: 'strict'`: a peer must never be told of something that a power cut can take back.
 
 ### 6.2 Versions and conflicts
 
-On a local modification, `vv[me] = (vv[me] ?? 0) + 1` (other components unchanged). On applying a remote entry, the remote `vv` is stored as-is.
+On a local modification, `vv[me] = max(now, lastStamp + 1, (vv[me] ?? 0) + 1)` (other components unchanged); `lastStamp` is kept per folder and survives leaving it. A plain counter would restart after a pruned tombstone or a rejoin, and a new file would look older than the old delete. On applying a remote entry that dominates, the remote `vv` is stored as-is. An entry whose `vv[me]` is beyond anything we can have issued ends the session. (Amended 2026-12-31.)
 
 Comparing local `L` and remote `R` for the same path:
 - `R` dominates `L` → apply `R` (download, or apply delete).
 - `L` dominates `R` → do nothing (the peer will pull from us).
-- Equal → nothing.
+- Equal → nothing. (Equal but with different content is treated as concurrent.)
 - Concurrent → **conflict**, resolved deterministically and symmetrically so that any number of devices converge to the same result:
-  - Delete vs. modify: the modify wins; the file lives. The deleting device adopts the modify entry as-is.
-  - Concurrent entries with **equal hash** (same content reached independently, or the same conflict copy created by two resolvers): no copy is made; both adopt the entry with the greater `(mtime, deviceId)` as-is.
-  - Modify vs. modify with different content: the winner `W` is the entry with the greater `(mtime, modifiedBy)`; the loser is `X`. The device **holding X's content** (a) writes a conflict copy at a path derived only from X: `<stem> (conflict <X.modifiedBy short name> <X.mtime as UTC YYYY-MM-DD HH-mm> <first 6 hex of X.hash>)<ext>`, recorded as a new local modification (fresh `vv` increment); (b) adopts `W` as-is at the original path (same `vv` as `W`, no increment). The device holding `W` does nothing. Any third device holding `X` runs the same rule and produces the same copy path; because the copy's hash equals X's, the equal-hash rule merges the duplicate entries without another copy. Result everywhere: `W` at the original path, exactly one conflict copy.
-  - Dir vs. file at one path: treat as modify/modify, with the dir counted as the loser.
+  - Delete vs. modify: the modify wins; the file lives. The deleting device adopts the modify entry.
+  - Concurrent entries with **equal hash** (same content reached independently, or the same conflict copy created by two resolvers): no copy is made; the entry with the greater `(mtime, modifiedBy)` is adopted.
+  - Modify vs. modify with different content: the winner `W` is the entry with the greater `(mtime, modifiedBy)`; the loser is `X`. The device **holding X's content** (a) writes a conflict copy at a path derived only from X: `<stem> (conflict <X.modifiedBy short name> <X.mtime as UTC YYYY-MM-DD HH-mm> <first 6 hex of X.hash>)<ext>`, recorded as a new local modification (fresh `vv` increment); (b) once the copy is committed, adopts `W` at the original path. Any third device holding `X` runs the same rule and produces the same copy path; because the copy's hash equals X's, the equal-hash rule merges the duplicate entries without another copy. Result everywhere: `W` at the original path, exactly one conflict copy.
+    If something else is stored at that path, most likely an earlier copy of `X` that was edited since, the copy takes the next free name: ` 2` after the hash, then ` 3`. (Added 2026-12-31.)
+  - Dir vs. file at one path: the dir stays and the **file** moves to its conflict-copy path. Moving a dir would mean moving every child, including ones being added elsewhere right now. (Amended 2026-12-31.)
+  - **The losing side joins** (added 2026-12-31): in every concurrent case it stores the winner with the greatest of each `vv` component, no increment. With the winner's own `vv`, "edit beats delete" and "newest wins" could go round between three devices for ever. Only the side that has saved the copy joins, so nothing is dominated before it is safe.
+  - **The winning side announces again** (added 2026-12-31): it journals its unchanged entry with a fresh `localSeq` and the same `vv`, because the peer may have refused it earlier for a version it has since replaced. This ends, as only one side of a pair wins.
 - Rename and move are delete + create. A moved file costs no bytes because its chunks are already present locally (§6.4).
 
 Conflicts are surfaced in the UI as a non-blocking notice listing the conflict copies, with "keep this one" shortcuts that simply delete the other.
@@ -181,15 +187,19 @@ The **CAS** at `/sync/cas/<first 2 hex>/<rest>` is a **transit cache only**: chu
 A folder's bytes live behind one interface with two implementations:
 
 ```ts
-interface LocalStore {
+interface LocalStore {                                    // amended 2026-12-31
   list(): AsyncIterable<{ path; kind; size; mtime }>;
+  stat(path): Promise<{ kind; size; mtime } | null>;
   read(path): Promise<ReadableStream<Uint8Array>>;         // re-opens the underlying file each call
-  write(path, chunks: Hash[], expected?: { size; mtime }): Promise<{ size; mtime }>; // atomic; fails if expected mismatch
-  remove(path): Promise<void>;
-  rename(from, to): Promise<void>;
+  readRange(path, offset, size): Promise<Uint8Array>;
+  write(path, chunks: AsyncIterable<Uint8Array>, expected?: { size; mtime } | null): Promise<{ size; mtime }>; // atomic; makes parents; null = must not exist
+  mkdir(path): Promise<void>;
+  trash(path, expected?: { size; mtime }): Promise<void>;  // a file goes to the trash; a dir must be empty
   watch?(cb): () => void;                                 // optional accelerator
 }
 ```
+
+`stat` must match the stored name **exactly**, case included, on case-insensitive file systems too, while an NFC path still finds a name stored as NFD; otherwise a rename that changes only case is lost.
 
 - **`OpfsStore`** (every browser): files under `/sync/folders/<folderId>/…`, written by a storage worker through `FileSystemSyncAccessHandle`. Atomicity: where `FileSystemFileHandle.move()` exists, write to `/sync/tmp/<id>` and move into place; where it does not (WebKit), write an **intent marker** `{folderId, path, hash}` to IndexedDB, write the final file in place (`truncate(0)`, write all, `flush`), then clear the marker. On startup any remaining marker causes the file to be re-verified against `hash` and re-assembled from the CAS (chunks are retained in the CAS until the marker clears). Deletes move into `/sync/trash/<folderId>/<timestamp>-<path>` (§6.8) using `move()` or copy+remove.
 - **`FsapiStore`** (Chromium with a granted handle): reads via `getFile()` at call time; writes via `createWritable()` (atomic on `close()` in Chromium) directly on the target handle; `watch` wraps `FileSystemObserver` when present. If `queryPermission()` is not `granted` at launch, the folder enters a **Reconnect folder** state (a button; `requestPermission()` needs a user gesture) and does not sync until granted.
@@ -198,7 +208,9 @@ Both stores report `{size, mtime}` after every write; the engine records it as `
 
 ### 6.6 Change detection
 
-Per folder, a **scan** lists the store, compares each path's `(size, mtime)` against the local `observed` record (never against the replicated `mtime`, which belongs to another device's clock and filesystem), and re-chunks only paths that differ or are new; missing paths become tombstones. A re-chunked path whose hash is unchanged only updates `observed` (no new version). A path with no `observed` record (first scan after folder add) is treated as new. Scans run: on folder add, on peer connect, when the tab becomes visible or focused, every 30 s while any peer is connected and the tab is visible, and on `watch` events (debounced 500 ms). A scan runs under a Web Lock per folder so two cannot overlap. Scans skip the built-in ignore list (`.DS_Store`, `Thumbs.db`, `desktop.ini`, `*.tmp`, `*.crdownload`, `*.part`, `.git/` contents, `node_modules/`), and skip files that are still growing (size changed between two stat calls 1 s apart).
+Per folder, a **scan** lists the store, compares each path's `(size, mtime)` against the local `observed` record (never against the replicated `mtime`, which belongs to another device's clock and filesystem), and re-chunks only paths that differ or are new; missing paths become tombstones, except in a wiped store (below). A re-chunked path whose hash is unchanged only updates `observed` (no new version). A path with no `observed` record (first scan after folder add) is treated as new. Scans run: on folder add, on peer connect, when the tab becomes visible or focused, every 30 s while any peer is connected and the tab is visible, and on `watch` events (debounced 500 ms). A scan runs under a Web Lock per folder so two cannot overlap. Scans skip the built-in ignore list (`.DS_Store`, `Thumbs.db`, `desktop.ini`, `*.tmp`, `*.crdownload`, `*.part`, `.git/` contents, `node_modules/`), and skip files that are still growing (size changed between two stat calls 1 s apart).
+
+**Wiped store** (added 2026-12-31). Cleared browser storage or an unmounted folder must not delete the folder everywhere. If at least 3 live files are missing, and no file is left except ones the applier has written since (by `contentSeq`), nothing is changed and the folder pauses with `attention: 'emptied'`. Only files count, as writing one file brings its parent dirs back. The pause is stored and survives restarts; it ends when the user confirms the deletes, or by itself when fewer than 3 files are missing. The price is a question to a user who deletes everything on purpose.
 
 A local change updates the index (new vv, new `localSeq`) and immediately sends an `INDEX` frame with the changed entries to every connected peer for that folder.
 
@@ -218,18 +230,20 @@ Control frames are JSON objects `{ t: <type>, id: <nanoid>, ...payload }` serial
 
 | Frame | Direction | Payload |
 |---|---|---|
-| `HELLO` | both, once | `{deviceId, protocol: 2, folders: [{folderId, headSeq}]}` — only accepted folders; the intersection is what syncs |
-| `FOLDER_OFFER` | member → invitee | `{folder: {folderId, name, members, createdBy, createdAt}}` |
-| `FOLDER_ACCEPT` / `FOLDER_DECLINE` | invitee → member | `{folderId}`; accept adds `acceptedAt` to the member record and propagates as metadata |
-| `FOLDER_META` | both | `{folderId, name?, members?, updatedAt}` — LWW per §4 |
-| `INDEX_REQ` | both, per folder | `{folderId, sinceSeq}` |
-| `INDEX` | both | `{folderId, fromSeq, toSeq, headSeq, entries: Entry[]}` — a contiguous range of the sender's journal; batches cut at ≈ 48 KiB of JSON (chunk lists make entries large); live changes are sent the same way with `fromSeq = previous toSeq + 1` |
+| `HELLO` | both, on connect and when the shared folders change | `{protocol: 2, folders: [{folderId, epoch, headSeq}]}` — only folders the **receiving** device is an active member of, so it learns no other folder ids; the intersection is what syncs |
+| `FOLDER_OFFER` | member → invitee | `{folder: {folderId, name, nameUpdatedAt, nameUpdatedBy, members, createdBy, createdAt}}` |
+| `FOLDER_ACCEPT` / `FOLDER_DECLINE` | invitee → member | `{folderId}`; honoured, but **not sent**: the invitee's `FOLDER_META` says the same, and a late decline could cancel a newer invitation |
+| `FOLDER_META` | both | `{folder}` as in `FOLDER_OFFER` — merged per §4; sent on connect and after each change |
+| `INDEX_REQ` | both, per folder | `{folderId, epoch, sinceSeq}` |
+| `INDEX` | both | `{folderId, epoch, fromSeq, toSeq, headSeq, entries: Entry[]}` — a contiguous range of the sender's journal; batches cut at ≈ 48 KiB of JSON (chunk lists make entries large); live changes are sent the same way with `fromSeq = previous toSeq + 1` |
 | `CHUNK_REQ` | downloader | `{requestId, folderId, hash, size}` |
 | `CHUNK` (binary 0x02) | uploader | pieces in order; `pieceCount = ceil(size / 65 520)` |
 | `CHUNK_ERR` | uploader | `{requestId, code: 'NOT_AVAILABLE' \| 'READ_ERROR'}` |
 | `CANCEL` | downloader | `{requestId}` |
-| `SYNCED` | both | `{folderId, withSeq}` — "I have applied everything of yours up to `withSeq`" |
+| `SYNCED` | both | `{folderId, epoch, withSeq}` — "I have applied everything of yours up to `withSeq`" |
 | `PING`/`PONG` | both | `{t}` every 20 s; no `PONG` in 15 s → tear down and reconnect |
+
+(Table amended 2026-12-31: `epoch`, `HELLO`, the folder frames. Control frames carry no `id`. `requestId`s count up from 1 and stay below 2^31; the speed test's stream ids have the top bit set, as both share one reassembler.)
 
 Rules that make this correct regardless of timing:
 1. **Pull only.** Bytes move only in answer to a `CHUNK_REQ`. Nobody pushes file data.
@@ -241,15 +255,15 @@ Rules that make this correct regardless of timing:
 7. **Resume.** Chunks land in the CAS as they verify; `pending` survives reloads; a reconnect re-requests only missing chunks. Partial files are never visible in a store.
 8. **Version check.** A `HELLO` with a different `protocol` ends the connection with a visible "update the app on <device>" message.
 9. **Contiguous cursors.** A receiver accepts an `INDEX` batch only if `fromSeq === cursor + 1`; it then writes the entries (to `pending` or applies them) in one IndexedDB transaction together with `cursor = toSeq`. Any other `fromSeq` (a live frame arriving mid catch-up, a batch lost to a reconnect) is discarded and answered with a fresh `INDEX_REQ {sinceSeq: cursor}`. Gaps are therefore impossible.
-10. **Authorisation.** Every folder-scoped frame is honoured only if the sending device is a member of that folder with `acceptedAt` set (for `FOLDER_OFFER`, only if the sender is a member and we are listed as invited).
+10. **Authorisation.** Every folder-scoped frame is honoured only if the sending device is a member of that folder with `acceptedAt` set (for `FOLDER_OFFER`, only if the sender is a member and we are listed as invited). Who may change what in the metadata: §4.
 
-Chunk verification happens in the storage worker as the last piece arrives; a mismatch discards the chunk, retries once, then marks the file as errored for that session (visible in the UI, retried on next connect).
+Chunk verification happens in the storage worker as the last piece arrives; a mismatch discards the chunk, retries once, then marks the file as errored (visible in the UI). A chunk that failed or was refused is asked for again after 60 s, or on the next connect. A peer that answers nothing for 60 s while requests are outstanding is disconnected. (Amended 2026-12-31.)
 
 ### 6.8 Deletes and trash
 
-Applying a remote tombstone moves the file to the folder's trash (OPFS; for FSAPI-placed folders the file is first copied into OPFS trash, then removed from the real folder). Trash entries expire after 30 days. Restore creates a fresh local modification. A local delete is recorded as a tombstone immediately; the bytes stay in the CAS until GC.
+Applying a remote tombstone moves the file to the folder's trash (OPFS; for FSAPI-placed folders the file is first copied into OPFS trash, then removed from the real folder). Trash entries expire after 30 days. Restore creates a fresh local modification. A local delete is recorded as a tombstone at the next scan. A dir is removed only when empty; one that still holds files is journaled as alive again. (Amended 2026-12-31.)
 
-Tombstones are kept in the index until **every current member** has acknowledged them (its latest `SYNCED.withSeq ≥` the tombstone's `localSeq`) **and** 90 days have passed; a member that never returns blocks pruning until it is removed from the folder. Pruning earlier would let a long-offline device resurrect the file everywhere.
+Tombstones are kept in the index until **every current member** has acknowledged them (its latest `SYNCED.withSeq ≥` the tombstone's `localSeq`, in the current epoch; our own record needs none) **and** 90 days have passed; a member that never returns blocks pruning until it is removed from the folder. Pruning earlier would let a long-offline device resurrect the file everywhere.
 
 ### 6.9 Concurrency and workers
 
@@ -261,6 +275,16 @@ Tombstones are kept in the index until **every current member** has acknowledged
 ### 6.10 Engine state (per folder, per peer)
 
 `disconnected → connecting → exchanging-index → transferring → up-to-date`, plus `attention` when any file is errored or conflicted. The UI derives folder status from the worst peer state and transfer counters (files remaining, bytes/s over a 2 s window, ETA).
+
+### 6.11 Known limits, for M3 (added 2026-12-31)
+
+- **Member records are unsigned.** A removed but still trusted device can forge its way back through a member that has not heard of the removal. A member added while you were away is unknown to you until you meet the one who added it, or invite it yourself. After a mutual removal both sides must invite. Records signed with `updatedBy`'s identity key would settle all three; recommended before anyone uses folders.
+- **Trust and membership are separate.** Removing a trusted device ends its link and all traffic with it, but it stays a member and can still get the folder through a third device. M3 must offer to remove it from the folders too.
+- **Joining again after losing the files.** The new index does not know the device's own old versions, and its new ones count as later. A new file at the path of an old one that only this device ever changed replaces it everywhere, with no conflict copy. A `vv` component per epoch would settle it.
+- `LocalStore.stat` must match names exactly (§6.5); every real store needs a test for it.
+- A dir that holds only ignored files (§6.6) can't be deleted by a peer: it stays, and is announced as alive again.
+- Chunks in the cache that no pending file wants any more are only collected by the GC of §6.4, which does not exist yet.
+- The list of conflict copies in a folder's status is kept in memory, on the device that made them, until a restart.
 
 ## 7. Placements (where a folder lives on a device)
 

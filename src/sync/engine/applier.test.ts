@@ -778,9 +778,31 @@ describe("applyPending: conflicts", () => {
     expect(await a.text(copyOf(x))).toBe("something else");
     expect(await a.text("n.txt")).toBe("from A");
     expect(await a.db.listPending(F)).toHaveLength(1);
+    // Once it is known to belong there, the copy takes the next name.
     await a.scan();
-    expect(await a.apply()).toMatchObject({ applied: 0, rescan: true });
-    expect((await a.db.listPending(F))[0].error).toBeTruthy();
+    const second = conflictPath(x, "A", 2);
+    expect(await a.apply()).toMatchObject({ applied: 1, conflicts: [second], rescan: false });
+    expect(await a.text(copyOf(x))).toBe("something else");
+    expect(await a.text(second)).toBe("from A");
+    expect(await a.text("n.txt")).toBe("from B");
+    await syncAll(a, b);
+    await expectConverged(a, b);
+    expect(a.store.files().size).toBe(3);
+  });
+
+  it("a crash after a second copy: a rerun ends in the same state, without a third", async () => {
+    const { a, b, x } = await conflict();
+    a.write(copyOf(x), "something else");
+    await a.scan();
+    await ship(b, a);
+    await cached(a, "from B");
+    a.store.failOn.write = (path) => (path === "n.txt" ? new Error("crash") : null);
+    await a.apply();
+    a.store.failOn = {};
+    expect((await a.apply()).applied).toBe(1);
+    await syncAll(a, b);
+    await expectConverged(a, b);
+    expect(a.store.files().size).toBe(3);
   });
 
   it("a losing file whose bytes changed under the same size and time gets an error until it is edited", async () => {
