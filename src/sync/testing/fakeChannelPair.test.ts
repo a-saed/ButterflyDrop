@@ -39,6 +39,27 @@ describe("createFakeChannelPair", () => {
     expect(lows).toBe(1);
   });
 
+  it("runs all microtasks between two listeners, and no other event", async () => {
+    const [a, b] = createFakeChannelPair();
+    await vi.advanceTimersByTimeAsync(0);
+    const log: string[] = [];
+    const removed = () => log.push("removed");
+    b.addEventListener("message", (e) => {
+      const n = new Uint8Array(e!.data)[0];
+      log.push(`first ${n}`);
+      b.removeEventListener("message", removed);
+      void (async () => {
+        for (let i = 0; i < 20; i++) await null;
+        log.push(`woken by ${n}`);
+      })();
+    });
+    b.addEventListener("message", removed);
+    b.addEventListener("message", (e) => log.push(`second ${new Uint8Array(e!.data)[0]}`));
+    for (const n of [1, 2]) a.send(new Uint8Array([n]).buffer);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(log).toEqual(["first 1", "woken by 1", "second 1", "first 2", "woken by 2", "second 2"]);
+  });
+
   it("send after breakLink() throws and both ends close", async () => {
     const pair = createFakeChannelPair();
     const [a, b] = pair;

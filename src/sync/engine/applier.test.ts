@@ -805,6 +805,17 @@ describe("applyPending: conflicts", () => {
     expect(a.store.files().size).toBe(3);
   });
 
+  it("a row that would get more versions than a peer accepts gets an error, and nothing is changed", async () => {
+    const { a, x } = await conflict();
+    const others = Object.fromEntries(Array.from({ length: 1024 }, (_, i) => [`other ${i}`, 1]));
+    await a.offer("peer", await file("n.txt", "from B", others, { mtime: 9e12 }));
+    await cached(a, "from B");
+    expect(await a.apply()).toMatchObject({ applied: 0, conflicts: [], rescan: false });
+    expect((await a.db.listPending(F))[0].error).toBeTruthy();
+    expect(await a.entry("n.txt")).toEqual(x);
+    expect([...a.store.files().keys()]).toEqual(["n.txt"]);
+  });
+
   it("a losing file whose bytes changed under the same size and time gets an error until it is edited", async () => {
     const { a, b } = await conflict();
     const real = a.store.readRange.bind(a.store);
@@ -889,7 +900,7 @@ describe("applyPending: a store that lost its files", () => {
   });
 
   it("a dir that was only kept or got new metadata keeps its contentSeq", async () => {
-    for (const e of [dir("d", { peer: 1 }, 9e12), tombstone("d", { me: 9e12 }, "dir")]) {
+    for (const e of [dir("d", { peer: 1 }, 9e12), tombstone("d", { "epoch-me": 9e12 }, "dir")]) {
       const d = await withFiles("d/a");
       const { contentSeq } = (await d.db.getRow(F, "d"))!;
       await d.offer("peer", e);

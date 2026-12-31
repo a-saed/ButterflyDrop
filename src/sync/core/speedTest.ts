@@ -7,8 +7,11 @@ export interface SpeedResult {
   mbPerSec: number;
 }
 
-/** Sender pauses while this much is queued in the channel… */
-export const SPEED_HIGH_WATER = 1024 * 1024;
+/**
+ * Sender pauses while this much is queued in the channel. Folder transfers wait for the same
+ * `bufferedamountlow` but fill up to 1 MiB; if the test did too, it would leave them no room…
+ */
+export const SPEED_HIGH_WATER = 512 * 1024;
 /** …and resumes on `bufferedamountlow` at this threshold. */
 export const SPEED_LOW_WATER = 256 * 1024;
 /** Max wait for SPEED_READY and, after the last byte is queued, for SPEED_DONE. */
@@ -59,7 +62,7 @@ export function onSpeedReply(peer: object, f: { t: string } & Record<string, unk
 
 /**
  * Stream `bytes` of filler over the peer's channel and return the receiver's measurement
- * (first to last byte). Backpressure: queue while `bufferedAmount < 1 MiB`, then wait for
+ * (first to last byte). Backpressure: queue while `bufferedAmount < 512 KiB`, then wait for
  * `bufferedamountlow` (threshold 256 KiB). Any `send()` error rejects.
  */
 export function runSpeedTest(
@@ -131,9 +134,6 @@ export function runSpeedTest(
         ch.send(len === MAX_PAYLOAD ? full : chunkBuffer(id, len)); // throws → rejects
         sent += len;
         onProgress?.(sent);
-        // Folder transfers wait for the same `bufferedamountlow`. Refilling the buffer in one go would
-        // leave them no room for as long as the test runs, so they get a turn after every piece.
-        await Promise.resolve();
       }
       if (!finished) arm("the result");
     };

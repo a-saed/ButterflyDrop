@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { randomB64url } from "../core/encoding";
 import { createFakeChannelPair } from "../testing/fakeChannelPair";
 import { makeRig, requestedBy, rigIdentity, setupRigs, type Rig } from "../testing/engineRig";
+import type { MemoryStore } from "../testing/memoryStore";
 import { SyncEngine, type FolderStatus } from "./engine";
 import type { EngineFrame } from "./protocol";
 import type { Entry, Member } from "./types";
@@ -614,11 +615,12 @@ describe("hostile or broken peers", () => {
     const errors = quietErrors();
     const { rig, F, stores } = await syncedFolder(2, { "a.txt": "a" });
     const me = rig.devices[1].id;
+    const { epoch: ours } = (await rig.run(rig.devices[1].db.getFolder(F)))!;
     const { epoch, headSeq } = (await rig.run(rig.devices[0].db.getFolder(F)))!;
     const index = (count: number): EngineFrame => {
       const entry: Entry = {
         path: "a.txt", kind: "file", size: 0, mtime: 1, hash: null, chunks: [],
-        vv: { [me]: count }, modifiedBy: me, deleted: true, deletedAt: 1,
+        vv: { [ours]: count }, modifiedBy: me, deleted: true, deletedAt: 1,
       };
       return { t: "INDEX", folderId: F, epoch, fromSeq: headSeq + 1, toSeq: headSeq + 1, headSeq: headSeq + 1, entries: [entry] };
     };
@@ -1209,6 +1211,71 @@ describe("starting and stopping", () => {
     expect(stores[1].files().has("b.txt")).toBe(false);
     await rig.run(b.engine.start());
     expect(b.engine.getSnapshot()).toEqual([]);
+  });
+});
+
+describe("joining again", () => {
+  async function leave(rig: Rig, F: string) {
+    await rig.run(rig.devices[0].engine.leaveFolder(F));
+    await rig.settle();
+  }
+  async function rejoin(rig: Rig, F: string) {
+    const { id, publicKey } = rig.devices[0];
+    await rig.run(rig.devices[1].engine.offerFolder(F, { deviceId: id, name: "Device 0", publicKey }));
+    await rig.settle();
+    await rig.run(rig.devices[0].engine.acceptFolder(F));
+    await rig.settle();
+    rig.expectConverged(F);
+    allUpToDate(rig, F);
+  }
+  const conflictCopies = (store: MemoryStore) => [...store.files().keys()].filter((p) => p.includes("(conflict "));
+
+  it.each(["restored from a backup", "saved again"])("with an old version %s, both versions survive", async (how) => {
+    const { rig, F, stores, scan } = await syncedFolder(2, { "a.txt": "v1", "b.txt": "b" });
+    const restore = stores[0].wipe();
+    restore();
+    await rig.elapse(1_000);
+    stores[0].userWrite("a.txt", "v2");
+    await scan(0);
+    await rig.settle();
+    rig.expectConverged(F);
+
+    await leave(rig, F);
+    stores[0].userDelete("a.txt");
+    if (how === "saved again") stores[0].userWrite("a.txt", "v1");
+    else restore();
+    await rejoin(rig, F);
+    for (const store of stores) {
+      const [copy, ...more] = conflictCopies(store);
+      expect(more).toEqual([]);
+      const text = (path: string) => new TextDecoder().decode(store.userRead(path));
+      expect([text("a.txt"), text(copy)]).toEqual(how === "saved again" ? ["v1", "v2"] : ["v2", "v1"]);
+    }
+  });
+
+  it("with unchanged files makes no copies and sends no content", async () => {
+    const { rig, F, stores } = await syncedFolder(2, { "a.txt": "a", "sub/b.txt": "b", "c.bin": noise(MiB, 9) });
+    const before = stores[1].files();
+    await leave(rig, F);
+    const sent = rig.bytesSent(0, 1) + rig.bytesSent(1, 0);
+    await rejoin(rig, F);
+    expect([...stores[0].files()].sort()).toEqual([...before].sort());
+    expect(rig.bytesSent(0, 1) + rig.bytesSent(1, 0) - sent).toBeLessThan(MiB / 10);
+  });
+
+  it("a delete made before leaving does not take a file made after it", async () => {
+    const { rig, F, stores, scan } = await syncedFolder(2, { "a.txt": "a", "b.txt": "b" });
+    stores[0].userDelete("a.txt");
+    await scan(0);
+    await rig.settle();
+    expect(stores[1].files().has("a.txt")).toBe(false);
+    await leave(rig, F);
+    // Nor when the clock was set back meanwhile.
+    rig.devices[0].clockAhead = -3600_000;
+    stores[0].userWrite("a.txt", "new");
+    await rejoin(rig, F);
+    expect(new TextDecoder().decode(stores[1].userRead("a.txt"))).toBe("new");
+    expect(conflictCopies(stores[1])).toEqual([]);
   });
 });
 

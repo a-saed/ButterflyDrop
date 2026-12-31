@@ -28,6 +28,8 @@ afterEach(() => {
   limit.chunks = 200_000;
 });
 
+const EPOCH = "o".repeat(22);
+
 async function rig() {
   const db = await openFolderDb(nanoid());
   opened.push(db);
@@ -39,7 +41,7 @@ async function rig() {
     createdBy: "me",
     createdAt: 1,
     members: [],
-    epoch: "e1",
+    epoch: EPOCH,
     headSeq: 0,
     lastStamp: 0,
     scannedSeq: 0,
@@ -130,12 +132,12 @@ describe("scanFolder", () => {
     expect(read).not.toHaveBeenCalled();
   });
 
-  it("an edit bumps only my vv component and sets modifiedBy to me", async () => {
+  it("an edit bumps only the vv component of our epoch and sets modifiedBy to me", async () => {
     const r = await rig();
     await r.apply("a");
     r.store.userWrite("a", "edited");
     expect((await r.scan()).changed).toBe(1);
-    expect(await r.entry("a")).toMatchObject({ vv: { peer: 5, me: 1_000_000 }, modifiedBy: "me", size: 6 });
+    expect(await r.entry("a")).toMatchObject({ vv: { peer: 5, [EPOCH]: 1_000_000 }, modifiedBy: "me", size: 6 });
     expect((await r.db.getFolder(F))!.lastStamp).toBe(1_000_000);
   });
 
@@ -185,7 +187,7 @@ describe("scanFolder", () => {
     const r = await rig();
     r.write("a", "b", "c");
     await r.scan();
-    expect((await r.journal()).map((e) => e.vv.me)).toEqual([1_000_000, 1_000_001, 1_000_002]);
+    expect((await r.journal()).map((e) => e.vv[EPOCH])).toEqual([1_000_000, 1_000_001, 1_000_002]);
     expect((await r.db.getFolder(F))!.lastStamp).toBe(1_000_002);
   });
 
@@ -547,7 +549,7 @@ describe("scanFolder", () => {
           mtime: observed.mtime,
           hash: "h",
           chunks: [{ hash: "c", size: 1 }],
-          vv: { me: 1 },
+          vv: { [EPOCH]: 1 },
           modifiedBy: "me",
           deleted: false,
         },
@@ -613,6 +615,26 @@ describe("what a scan journals is accepted by peers", () => {
     await r.scan({ me });
     const received = await overWire(r);
     expect(received.filter((e) => e.deleted).map((e) => e.path).sort()).toEqual(["old", "old/pre-1970.txt"]);
+  });
+
+  it("skips a change that would give an entry more versions than a peer accepts", async () => {
+    const r = await rig();
+    r.write("full", "gone", "almost");
+    await r.scan({ me });
+    const others = (n: number) => Object.fromEntries(Array.from({ length: n }, (_, i) => [String(i).padStart(22, "0"), 1]));
+    for (const [path, n] of [["full", 1024], ["gone", 1024], ["almost", 1023]] as const) {
+      const { entry, observed } = await r.row(path);
+      await r.db.commit(F, [{ entry: { ...entry, vv: others(n) }, observed }]);
+    }
+    const before = await r.entry("full");
+    r.store.userWrite("full", "edited");
+    r.store.userWrite("almost", "edited");
+    r.store.userDelete("gone");
+    expect(await r.scan({ me })).toEqual({ changed: 1, emptied: false, skipped: ["full", "gone"] });
+    expect(await r.entry("full")).toEqual(before);
+    expect((await r.entry("gone")).deleted).toBe(false);
+    expect(Object.keys((await r.entry("almost")).vv)).toHaveLength(1024);
+    expect(await overWire(r)).toHaveLength(3);
   });
 
   it("clamps the mtime a tombstone copies from its row", async () => {

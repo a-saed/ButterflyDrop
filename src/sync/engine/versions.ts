@@ -1,30 +1,35 @@
-import type { DeviceId, Entry, Vv } from "./types";
+import type { Entry, Vv } from "./types";
 
 export type Decision = "keep" | "take" | "take-and-copy-local";
 
-// Device ids come from peers, so "__proto__" or "toString" must behave like any other key.
-const count = (vv: Vv, id: DeviceId) => (Object.hasOwn(vv, id) ? vv[id] : 0);
-const ids = (a: Vv, b: Vv) => [...new Set([...Object.keys(a), ...Object.keys(b)])];
+// Epochs come from peers, so "__proto__" or "toString" must behave like any other key.
+const count = (vv: Vv, epoch: string) => (Object.hasOwn(vv, epoch) ? vv[epoch] : 0);
+const epochs = (a: Vv, b: Vv) => [...new Set([...Object.keys(a), ...Object.keys(b)])];
 
 export function compareVv(a: Vv, b: Vv): "equal" | "a" | "b" | "concurrent" {
   let aAhead = false;
   let bAhead = false;
-  for (const id of ids(a, b)) {
-    if (count(a, id) > count(b, id)) aAhead = true;
-    if (count(a, id) < count(b, id)) bAhead = true;
+  for (const epoch of epochs(a, b)) {
+    if (count(a, epoch) > count(b, epoch)) aAhead = true;
+    if (count(a, epoch) < count(b, epoch)) bAhead = true;
   }
   if (aAhead && bAhead) return "concurrent";
   return aAhead ? "a" : bAhead ? "b" : "equal";
 }
 
-export function bumpVv(vv: Vv, me: DeviceId, now: number, lastStamp: number): { vv: Vv; stamp: number } {
-  const stamp = Math.max(now, lastStamp + 1, count(vv, me) + 1);
-  return { vv: { ...vv, [me]: stamp }, stamp };
+/** `epoch` is that of our own index. */
+export function bumpVv(vv: Vv, epoch: string, now: number, lastStamp: number): { vv: Vv; stamp: number } {
+  const stamp = Math.max(now, lastStamp + 1, count(vv, epoch) + 1);
+  return { vv: { ...vv, [epoch]: stamp }, stamp };
 }
 
 export function joinVv(a: Vv, b: Vv): Vv {
-  return Object.fromEntries(ids(a, b).map((id) => [id, Math.max(count(a, id), count(b, id))]));
+  return Object.fromEntries(epochs(a, b).map((epoch) => [epoch, Math.max(count(a, epoch), count(b, epoch))]));
 }
+
+/** Peers refuse an entry with more components. */
+export const MAX_VV = 1024;
+export const isTooLong = (vv: Vv) => Object.keys(vv).length > MAX_VV;
 
 export const sameContent = (a: Entry, b: Entry) =>
   a.deleted || b.deleted ? a.deleted === b.deleted : a.kind === b.kind && a.hash === b.hash;

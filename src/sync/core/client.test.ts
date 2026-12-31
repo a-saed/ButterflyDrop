@@ -790,6 +790,24 @@ describe("SyncClient with the folder engine", { timeout: 30_000 }, () => {
     expect(rtc.net!.pcs).toHaveLength(2);
   });
 
+  it("a speed test and a transfer both finish on a slow link", async () => {
+    const [a, b] = await folderPair();
+    const links = rtc.net!.pcs.length;
+    Object.assign(rtc.net!.pcs[0].channelPair!.options, { bytesPerMs: 200, latencyMs: 200 });
+    const sent = watchLinks(a, b);
+    const F = await share(a, b, { "big.bin": noise(16 * MiB, 5) });
+    await until(() => bytesOf(sent.filter(isFolderData)) > MiB);
+    let result: { bytes: number } | Error | null = null;
+    // Alone it takes 84 s, longer than the engine waits for a peer that sends nothing.
+    a.client.runSpeedTest(snap(b).self!.deviceId, 16 * MiB).then((r) => (result = r), (e: Error) => (result = e));
+    await until(() => result !== null, 400_000);
+    expect(result).toMatchObject({ bytes: 16 * MiB });
+    await until(() => upToDate(F, a, b), 400_000);
+    same(F, a, b);
+    expect(linked(a, b)).toBe(true);
+    expect(rtc.net!.pcs).toHaveLength(links);
+  });
+
   it.each(["sender", "receiver"])("removing a device stops its folder traffic (by the %s)", async (by) => {
     const [a, b] = await folderPair();
     const sent = watchLinks(a, b);
@@ -920,6 +938,25 @@ describe("SyncClient with the folder engine", { timeout: 30_000 }, () => {
     expect(fake.stop).toHaveBeenCalledTimes(1);
   });
 
+  it("stop() does not wait for an engine that never gets created, and frees the lock", async () => {
+    const lock = fakeLocks();
+    let create: (e: SyncEngine) => void = () => {};
+    const a = plainSide({ lock, createEngine: () => new Promise<SyncEngine>((r) => (create = r)) });
+    const next = plainSide({ lock });
+    await startAll(a);
+    await next.client.start();
+    let over = false;
+    void a.client.stop().then(() => (over = true));
+    await until(() => over && snap(next).status === "ready", 1000);
+    // One that comes after all is stopped at once.
+    const late = { start: vi.fn(async () => {}), stop: vi.fn(async () => {}) };
+    create(late as unknown as SyncEngine);
+    await until(() => late.stop.mock.calls.length > 0, 1000);
+    expect(late.stop).toHaveBeenCalledTimes(1);
+    expect(late.start).not.toHaveBeenCalled();
+    expect(a.client.engine).toBeNull();
+  });
+
   it.each(["created", "started"])("stop() while the engine is being %s leaves nothing running", async (when) => {
     let go = () => {};
     const gate = new Promise<void>((r) => (go = r));
@@ -943,9 +980,11 @@ describe("SyncClient with the folder engine", { timeout: 30_000 }, () => {
     let over = false;
     void a.client.stop().then(() => (over = true));
     await elapse(100);
-    expect(over).toBe(false);
+    // What has been started may be writing.
+    expect(over).toBe(when === "created");
+    const stop = vi.spyOn(engine!, "stop");
     go();
-    await until(() => over);
+    await until(() => over && (when === "started" || stop.mock.calls.length > 0));
     expect(a.client.engine).toBeNull();
     expect(start).not.toHaveBeenCalled();
     await expect(engine!.createFolder("x").then((F) => engine!.scan(F))).rejects.toThrow();

@@ -145,7 +145,7 @@ describe("parseFrame", () => {
   it("accepts counts exactly at the limits", () => {
     for (const frame of [
       offer({ members: many(64, (i) => member({ deviceId: id(i) })) }),
-      withEntry(file({ vv: Object.fromEntries(many(64, (i) => [id(i), 0])) })),
+      withEntry(file({ vv: Object.fromEntries(many(1024, (i) => [id(i), 0])) })),
       index({ entries: many(5000, (i) => dir({ path: `d${i}` })), toSeq: 5000, headSeq: 5000 }),
       hello(many(10_000, (i) => ({ ...helloFolder, folderId: id(i) }))),
       offer({ name: "n".repeat(100), createdAt: 8.64e15 }),
@@ -197,7 +197,7 @@ describe("parseFrame", () => {
     ["a __proto__ vv key", () => withEntry(file({ vv: JSON.parse('{"__proto__": 1}') }))],
     ["an array as vv", () => withEntry(file({ vv: [] as unknown as Entry["vv"] }))],
     ["a negative vv component", () => withEntry(file({ vv: { [A]: -1 } }))],
-    ["too many vv components", () => withEntry(file({ vv: Object.fromEntries(many(65, (i) => [id(i), 0])) }))],
+    ["too many vv components", () => withEntry(file({ vv: Object.fromEntries(many(1025, (i) => [id(i), 0])) }))],
     ["a bad modifiedBy", () => withEntry(file({ modifiedBy: "me" }))],
     ["an over-long member list", () => offer({ members: many(65, (i) => member({ deviceId: id(i) })) })],
     ["a duplicate member", () => offer({ members: [member(), member()] })],

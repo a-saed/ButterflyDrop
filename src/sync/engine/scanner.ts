@@ -4,7 +4,7 @@ import { isIgnored, normalisePath } from "./paths";
 import { MAX_CHUNKS, MAX_TIME } from "./protocol";
 import type { LocalStore } from "./store";
 import type { DeviceId, Entry, LocalRow, Observed } from "./types";
-import { bumpVv } from "./versions";
+import { bumpVv, isTooLong } from "./versions";
 
 export interface ScanDeps {
   db: FolderDb;
@@ -131,8 +131,10 @@ export async function scanFolder(folderId: string, d: ScanDeps): Promise<ScanRes
   if (emptied(listed)) return { changed: 0, emptied: true, skipped };
 
   let lastStamp = folder.lastStamp;
-  const version = (content: Content, deletedAt?: number): Entry => {
-    const bumped = bumpVv(rows.get(content.path)?.entry.vv ?? {}, d.me, d.now(), lastStamp);
+  /** null if peers would refuse it. */
+  const version = (content: Content, deletedAt?: number): Entry | null => {
+    const bumped = bumpVv(rows.get(content.path)?.entry.vv ?? {}, folder.epoch, d.now(), lastStamp);
+    if (isTooLong(bumped.vv)) return null;
     lastStamp = bumped.stamp;
     const entry: Entry = { ...content, vv: bumped.vv, modifiedBy: d.me, deleted: deletedAt !== undefined };
     if (deletedAt !== undefined) entry.deletedAt = deletedAt;
@@ -189,12 +191,16 @@ export async function scanFolder(folderId: string, d: ScanDeps): Promise<ScanRes
   let batch: RowChange[] = [];
   const commit = (scanDone: boolean) => d.db.commit(folderId, batch, { lastStamp, scanDone });
   // A full batch waits for the next change, so that the last commit is never an empty one.
-  const add = async (change: RowChange) => {
+  const add = async (raw: string, entry: Entry | null, observed: Observed | null) => {
+    if (!entry) {
+      skipped.push(raw);
+      return;
+    }
     if (batch.length === BATCH) {
       await commit(false);
       batch = [];
     }
-    batch.push(change);
+    batch.push({ entry, observed });
     changed++;
   };
 
@@ -205,7 +211,7 @@ export async function scanFolder(folderId: string, d: ScanDeps): Promise<ScanRes
       continue;
     }
     const content: Content = { path, kind: "dir", size: 0, mtime: wireTime(found.mtime), hash: null, chunks: [] };
-    await add({ entry: version(content), observed: null });
+    await add(raw, version(content), null);
   }
 
   for (const { item, first } of changing) {
@@ -224,7 +230,7 @@ export async function scanFolder(folderId: string, d: ScanDeps): Promise<ScanRes
       await d.db.setObserved(folderId, path, observed);
     } else {
       const content: Content = { path, kind: "file", mtime: wireTime(after.mtime), ...hashed };
-      await add({ entry: version(content), observed });
+      await add(raw, version(content), observed);
     }
   }
 
@@ -233,7 +239,7 @@ export async function scanFolder(folderId: string, d: ScanDeps): Promise<ScanRes
   for (const path of gone.sort().reverse()) {
     const { kind, mtime } = rows.get(path)!.entry;
     const content: Content = { path, kind, size: 0, mtime: wireTime(mtime), hash: null, chunks: [] };
-    await add({ entry: version(content, deletedAt), observed: null });
+    await add(path, version(content, deletedAt), null);
   }
 
   // An idle scan of an already recorded journal must not cost a durable write.

@@ -7,10 +7,16 @@ import type { FolderRecord } from "./types";
 
 setupRigs();
 
-/** `SYNC_SEEDS=1000 SYNC_SEED=1` runs seeds 1 to 1000. Devices also remove each other if the seed is even. */
-const FIRST = Number(process.env.SYNC_SEED ?? 1);
-const COUNT = Number(process.env.SYNC_SEEDS ?? 40);
-const SEEDS = Array.from({ length: COUNT }, (_, i) => FIRST + i);
+/**
+ * `SYNC_SEEDS=1000 SYNC_SEED=1` runs seeds 1 to 1000. Devices also remove each other if the seed is even.
+ * Without either: 20 seeds as they come, 4 that restart in the middle of transfers, 6 in which everyone leaves.
+ */
+const { SYNC_SEED, SYNC_SEEDS } = process.env;
+const byDefault = !SYNC_SEED && !SYNC_SEEDS;
+const range = (first: number, count: number) => Array.from({ length: count }, (_, i) => first + i);
+const SEEDS = byDefault
+  ? [...range(1, 20), 55, 136, 156, 157, 36, 42, 69, 102, 112, 142]
+  : range(Number(SYNC_SEED ?? 1), Number(SYNC_SEEDS ?? 1));
 const STEPS = 60;
 const MAX_SKEW_MS = 10 * 60_000;
 const PATHS = ["a", "b", "d/a", "d/b", "d", "e/f/g", "e", "e/f"];
@@ -32,7 +38,7 @@ function noise(length: number, r: (below: number) => number): Uint8Array {
 }
 
 /** What the seeds have covered. */
-const seen = { restartsMidTransfer: 0, pauses: 0, conflicts: 0, restored: 0, confirmed: 0, rejoined: 0 };
+const seen = { restartsMidTransfer: 0, pauses: 0, conflicts: 0, restored: 0, confirmed: 0, rejoined: 0, everyoneLeft: 0 };
 
 it.each(SEEDS)("random edits, drops and restarts always converge, lose nothing and leak nothing (seed %i)", { timeout: 60_000 }, async (seed) => {
   // The names of conflict copies hold the time.
@@ -109,13 +115,6 @@ it.each(SEEDS)("random edits, drops and restarts always converge, lose nothing a
       .filter(([p, hash]) => hash !== "dir" && (p === path || p.startsWith(`${path}/`)))
       .map(([, hash]) => hash);
   let step = 0;
-  /**
-   * Files each device had when it lost them all and joined again, if nobody else had ever changed them. Its new
-   * index knows nothing of them, but its new versions count as later than all it made before, so whatever it now
-   * puts at such a path replaces its own old file.
-   */
-  const lost: [path: string, hash: string][][] = [[], [], []];
-  const touches = (a: string, b: string) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
   /** A user's change of `path`, if it is possible with what is there now. With `to`, a move. */
   const change = (i: number, path: string, fn: () => void, to?: string) => {
     const before = seenBy(i, path);
@@ -126,15 +125,14 @@ it.each(SEEDS)("random edits, drops and restarts always converge, lose nothing a
     }
     // If another device has deleted a file, moving it away and back does not save it.
     const wanted = new Set(before.filter((hash) => alive.has(hash)));
-    const old = lost[i].filter(([p]) => touches(p, path) || (to !== undefined && touches(p, to)));
-    for (const hash of [...before, ...old.map(([, hash]) => hash)]) alive.delete(hash);
+    for (const hash of before) alive.delete(hash);
     for (const hash of seenBy(i, to ?? path)) {
       if (wanted.has(hash) || !before.includes(hash)) alive.set(hash, `step ${step}: device ${i}, ${to ?? path}`);
     }
   };
 
-  /** Folders whose files are gone, until the user does something about it. */
-  const wiped = new Map<number, { epoch: string; files: [string, string][]; own: [string, string][]; restore: () => void }>();
+  /** Folders whose files are gone, until the user does something about it. `only`: what no other device had then. */
+  const wiped = new Map<number, { epoch: string; files: string[]; only: string[]; restore: () => void }>();
   const folderOf = (i: number) => rig.run(rig.devices[i].db.getFolder(F));
 
   async function wipe(i: number): Promise<void> {
@@ -148,8 +146,9 @@ it.each(SEEDS)("random edits, drops and restarts always converge, lose nothing a
     const files = [...store.files()].filter(([, hash]) => hash !== "dir");
     const known = files.filter(([p]) => rows.get(p)?.entry.deleted === false);
     if (known.length < EMPTIED_MIN_FILES || is !== "active") return;
-    const own = files.filter(([p]) => Object.keys(rows.get(p)?.entry.vv ?? {}).every((id) => id === rig.devices[i].id));
-    wiped.set(i, { epoch, files, own, restore: store.wipe() });
+    const hashes = files.map(([, hash]) => hash);
+    const only = hashes.filter((hash) => ![0, 1, 2].some((j) => j !== i && has(j, hash)));
+    wiped.set(i, { epoch, files: hashes, only, restore: store.wipe() });
     if (r(2)) await rig.elapse(r(1500));
     await rig.run(engine.scan(F)).catch(() => {});
     const now = (await folderOf(i))!;
@@ -160,7 +159,7 @@ it.each(SEEDS)("random edits, drops and restarts always converge, lose nothing a
 
   /** The user of a wiped folder brings the files back, says that they are meant to be gone, or joins again. */
   async function endWipe(i: number): Promise<void> {
-    const { epoch, files, own, restore } = wiped.get(i)!;
+    const { epoch, files, only, restore } = wiped.get(i)!;
     wiped.delete(i);
     const { engine } = rig.devices[i];
     const now = (await folderOf(i))!;
@@ -172,14 +171,13 @@ it.each(SEEDS)("random edits, drops and restarts always converge, lose nothing a
       return;
     }
     if (what === 1) {
-      for (const [, hash] of files) alive.delete(hash);
+      for (const hash of files) alive.delete(hash);
       await rig.run(engine.confirmEmptied(F)).catch(() => {});
       seen.confirmed++;
       return;
     }
-    // Only what no other device has yet went with the disk.
-    for (const [, hash] of files) if (![0, 1, 2].some((j) => has(j, hash))) alive.delete(hash);
-    lost[i].push(...own);
+    // Only what no other device had went with the disk.
+    for (const hash of only) if (!has(i, hash)) alive.delete(hash);
     if (goesOn) await attempt(engine.leaveFolder(F));
     seen.rejoined++;
   }
@@ -242,14 +240,27 @@ it.each(SEEDS)("random edits, drops and restarts always converge, lose nothing a
   for (const i of inside) {
     for (let j = 0; j < 3; j++) {
       // Two that removed each other, or whom only a removed one has invited, agree only once they are invited again.
-      if (!removals) expect(isIn(i, j), `${j} in ${i}`).toBe(inside.includes(j));
+      if (!removals && inside.includes(j)) {
+        // Two that left and invited each other back can't convince a third, for whom both are gone.
+        if (inside.some((k) => isIn(i, k) && isIn(k, j))) expect(isIn(i, j), `${j} in ${i}`).toBe(true);
+      } else if (!removals && records[j]?.status !== "offered") {
+        // One that left and was invited again says nothing before it answers, not even that it had left.
+        expect(isIn(i, j), `${j} in ${i}`).toBe(false);
+      }
       if (!isIn(i, j) || !isIn(j, i)) continue;
       expect(records[i]!.members).toEqual(records[j]!.members);
       expect(records[i]!.name).toBe(records[j]!.name);
     }
   }
   expect(leaks).toEqual([]);
-  if (!inside.length) return;
+  const expectNothingLost = () => {
+    const left = new Set(rig.devices.flatMap((d) => [...d.store(F).files().values()]));
+    expect([...alive].filter(([hash]) => !left.has(hash))).toEqual([]);
+  };
+  if (!inside.length) {
+    seen.everyoneLeft++;
+    return expectNothingLost();
+  }
 
   const accepts = async (i: number, j: number) => {
     const record = await rig.run(rig.devices[i].db.getFolder(F));
@@ -281,14 +292,14 @@ it.each(SEEDS)("random edits, drops and restarts always converge, lose nothing a
   }
   await rig.settle();
   // What a device could not supply just then, such as from a wiped folder, is asked for again after a minute.
-  if (members.length > 1 && members.some((i) => folder(i).state !== "up-to-date")) {
+  // Whoever waits for that says so: a transfer that has just stopped must fail below.
+  if (members.some((i) => folder(i).errors.some((e) => e.message.includes("can't provide")))) {
     await rig.elapse(65_000);
     await rig.settle();
   }
   if (members.length > 1) rig.expectConverged(F);
   expect(leaks).toEqual([]);
-  const left = new Set(rig.devices.flatMap((d) => [...d.store(F).files().values()]));
-  expect([...alive].filter(([hash]) => !left.has(hash))).toEqual([]);
+  expectNothingLost();
   if ([...rig.devices[host].store(F).files().keys()].some((p) => p.includes("(conflict "))) seen.conflicts++;
   for (const i of members) {
     const alone = members.length === 1;
@@ -296,6 +307,7 @@ it.each(SEEDS)("random edits, drops and restarts always converge, lose nothing a
   }
 });
 
-it.runIf(COUNT >= 40)("the seeds cover what they are meant to", () => {
-  for (const [what, times] of Object.entries(seen)) expect(times, what).toBeGreaterThan(4);
+it.runIf(byDefault)("the seeds cover what they are meant to", () => {
+  // Each comes up at least 6 times, so a change that shifts what a seed does need not fail here.
+  for (const [what, times] of Object.entries(seen)) expect(times, what).toBeGreaterThanOrEqual(3);
 });

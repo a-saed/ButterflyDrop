@@ -65,7 +65,7 @@ describe("speed test", () => {
     const r = await p;
     expect(r.bytes).toBe(4 * MiB);
     expect(maxBuffered).toBeGreaterThan(0);
-    expect(maxBuffered).toBeLessThanOrEqual(MiB + 65_536);
+    expect(maxBuffered).toBeLessThanOrEqual(MiB / 2 + 65_536);
     expect(a.bufferedAmountLowThreshold).toBe(256 * 1024);
     // 4 MiB at 1000 B/ms drains in ≈ 4.2 s
     expect(r.ms).toBeGreaterThan(3000);
@@ -151,7 +151,7 @@ describe("speed test", () => {
     const p = runSpeedTest(peer, 4 * MiB);
     const settled = expect(p).rejects.toThrow();
     await vi.advanceTimersByTimeAsync(10); // READY is tiny; the sender is now parked on backpressure
-    expect(a.bufferedAmount).toBeGreaterThanOrEqual(MiB);
+    expect(a.bufferedAmount).toBeGreaterThanOrEqual(MiB / 2);
     // Transport dies: close() that never emits "close" (allowed by the spec after pc.close()).
     a.close = () => {};
     (a as { readyState: string }).readyState = "closed";
@@ -178,7 +178,7 @@ describe("speed test", () => {
     const p = runSpeedTest(peer, 4 * MiB);
     const settled = expect(p).rejects.toThrow("closed");
     await vi.advanceTimersByTimeAsync(5);
-    expect(a.bufferedAmount).toBeGreaterThanOrEqual(MiB); // parked on backpressure
+    expect(a.bufferedAmount).toBeGreaterThanOrEqual(MiB / 2); // parked on backpressure
     peer.channel = null;
     await vi.advanceTimersByTimeAsync(1000); // the next bufferedamountlow (≈ 0.8 s) re-checks the channel
     await settled;

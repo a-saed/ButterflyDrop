@@ -341,9 +341,9 @@ export class SyncClient {
     });
   }
 
-  /** Null if there is nothing to wait for. */
+  /** Null if there is nothing to wait for. An engine still to come has written nothing, and `bootEngine` stops it. */
   private stopEngine(): Promise<void> | null {
-    if (!this.engineBoot) return null;
+    if (!this.engineBoot || this.creatingEngine) return null;
     const engine = this.attached;
     this._engine = null;
     this.attached = null;

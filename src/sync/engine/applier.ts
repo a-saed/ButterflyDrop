@@ -4,7 +4,7 @@ import { conflictPath, isIgnored, normalisePath } from "./paths";
 import type { ScanDeps } from "./scanner";
 import { ChangedError, NotEmptyError, NotFoundError, type ChunkCache } from "./store";
 import type { ChunkRef, Entry, LocalRow, Observed, PendingRow, Vv } from "./types";
-import { bumpVv, compareVv, joinVv, resolve, sameContent } from "./versions";
+import { bumpVv, compareVv, isTooLong, joinVv, resolve, sameContent } from "./versions";
 
 export interface ApplyDeps extends ScanDeps {
   cache: ChunkCache;
@@ -24,6 +24,11 @@ type Outcome = "done" | "waiting" | { missing: ChunkRef[] };
 type Update = { row: PendingRow; local: LocalRow | null; vv: Vv };
 
 const SHORT_NAME = 6;
+
+/** Call before the store is changed: what can't be journaled must not be in it. */
+function checkLength(vv: Vv): void {
+  if (isTooLong(vv)) throw new Error("too many devices have changed this path");
+}
 
 type LiveRow = LocalRow & { entry: { deleted: false } };
 const isLive = (row: LocalRow | null): row is LiveRow => row !== null && !row.entry.deleted;
@@ -70,7 +75,8 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
   let unsyncedIn: Set<string> | undefined;
 
   const bump = (vv: Vv): Vv => {
-    const bumped = bumpVv(vv, d.me, d.now(), lastStamp);
+    const bumped = bumpVv(vv, folder.epoch, d.now(), lastStamp);
+    checkLength(bumped.vv);
     lastStamp = bumped.stamp;
     return bumped.vv;
   };
@@ -118,7 +124,8 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
       if (!known) {
         if (isLive(row) && !found) throw new ChangedError(path);
         const entry: Entry = {
-          path, kind: "file", size, mtime, hash, chunks: refs, vv: {}, modifiedBy: d.me, deleted: false,
+          path, kind: "file", size, mtime, hash, chunks: refs, vv: bump(row?.entry.vv ?? {}), modifiedBy: d.me,
+          deleted: false,
         };
         let observed: Observed;
         if (!found) {
@@ -130,7 +137,7 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
           observed = { size: found.size, mtime: found.mtime };
         }
         if (same) await d.db.setObserved(folderId, path, observed);
-        else await commit({ entry: { ...entry, vv: bump(row?.entry.vv ?? {}) }, observed });
+        else await commit({ entry, observed });
       }
       conflicts.add(path);
       return;
@@ -146,9 +153,10 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
       if (found?.kind === "file" || isLiveFile(row)) {
         if (!isLiveFile(row) || !isAsIndexed(row, found)) throw new ChangedError(parent);
         await keepCopy(row.entry, storedContent(d.store, row));
+        const change = dirAt(row.entry, row.entry.vv);
         await d.store.trash(parent, row.observed!);
         await d.store.mkdir(parent);
-        await commit(dirAt(row.entry, row.entry.vv));
+        await commit(change);
       } else if (!found) {
         continue;
       }
@@ -278,6 +286,7 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
       return "done";
     }
     const update: Update = { row, local, vv: local ? joinVv(local.entry.vv, entry.vv) : entry.vv };
+    checkLength(update.vv);
     if (entry.deleted) return applyDelete(update);
     const copyLocal = decision === "take-and-copy-local";
     return entry.kind === "dir" ? applyDir(update, copyLocal) : applyFile(update, copyLocal, last);

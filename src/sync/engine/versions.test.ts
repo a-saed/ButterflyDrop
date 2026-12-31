@@ -26,7 +26,7 @@ describe("version vectors", () => {
   it("joins to the greatest of each component", () => {
     expect(joinVv({ a: 2, b: 1 }, { b: 3, c: 1 })).toEqual({ a: 2, b: 3, c: 1 });
   });
-  it("treats object-prototype names as ordinary device ids", () => {
+  it("treats object-prototype names as ordinary epochs", () => {
     const a: Vv = JSON.parse('{"__proto__":2,"constructor":1}');
     const b: Vv = JSON.parse('{"__proto__":1}');
     expect(compareVv(a, b)).toBe("a");

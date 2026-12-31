@@ -1,6 +1,10 @@
 export type Hash = string;
 export type DeviceId = string;
-export type Vv = Record<DeviceId, number>;
+/**
+ * Counts per epoch: a device's folder index has a random one, renewed when the device joins again. Its old
+ * versions are unknown to the new index, so they must not look like earlier ones of the new.
+ */
+export type Vv = Record<string, number>;
 
 export interface ChunkRef {
   hash: Hash;

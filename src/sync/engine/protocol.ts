@@ -1,5 +1,6 @@
 import { isIgnored, MAX_PATH, normalisePath } from "./paths";
 import type { ChunkRef, DeviceId, Entry, Hash, LocalRow, Member, Vv } from "./types";
+import { MAX_VV } from "./versions";
 
 export interface SharedFolder {
   folderId: string;
@@ -33,7 +34,6 @@ const MIN_CHUNK = 64 * 1024;
 const MAX_CHUNK = 1024 * 1024;
 export const MAX_CHUNKS = 200_000;
 export const MAX_MEMBERS = 64;
-const MAX_VV = 64;
 export const MAX_NAME = 100;
 const MAX_ENTRIES = 5000;
 const MAX_FOLDERS = 10_000;
@@ -90,7 +90,7 @@ function path(v: unknown): string {
 function vv(v: unknown): Vv {
   const components = Object.entries(object(v));
   check(components.length <= MAX_VV);
-  return Object.fromEntries(components.map(([device, count]) => [id(device), int(count)]));
+  return Object.fromEntries(components.map(([epoch, count]) => [id(epoch), int(count)]));
 }
 
 function chunk(v: unknown): ChunkRef {

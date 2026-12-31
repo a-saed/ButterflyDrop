@@ -10,6 +10,8 @@ export interface FakeChannelPairOptions {
 }
 
 export type FakeChannelPair = [Channel, Channel] & {
+  /** May be changed while the link is up. */
+  options: FakeChannelPairOptions;
   /** Abrupt failure: both ends close now, everything in flight is lost, `send` throws. */
   breakLink(): void;
   /** Open both ends (used by the fake RTCPeerConnection once "connected"). */
@@ -26,6 +28,9 @@ export function later(fn: () => void, ms: number): void {
   if (ms > 0) setTimeout(fn, ms);
   else queueMicrotask(fn);
 }
+
+/** nextTick callbacks run once the microtask queue is empty, and before any timer. Fake timers leave both alone. */
+const afterMicrotasks = (fn: () => void) => queueMicrotask(() => process.nextTick(fn));
 
 class Link {
   broken = false;
@@ -90,6 +95,8 @@ class FakeChannel implements Channel {
   bufferedAmountLowThreshold = 0;
   readonly queue: ArrayBuffer[] = [];
   private pumping = false;
+  private readonly events: { t: string; e?: { data: ArrayBuffer } }[] = [];
+  private dispatching = false;
   private readonly listeners = new Map<string, Set<Fn>>();
   private readonly link: Link;
   private readonly index: number;
@@ -126,8 +133,32 @@ class FakeChannel implements Channel {
     this.listeners.get(t)?.delete(fn as unknown as Fn);
   }
 
+  /**
+   * As in a browser, all microtasks run between two listeners of one event, so what the first one wakes acts
+   * before the second one hears of it. The next event waits until every listener has run.
+   */
   emit(t: string, e?: { data: ArrayBuffer }): void {
-    for (const fn of [...(this.listeners.get(t) ?? [])]) fn(e);
+    this.events.push({ t, e });
+    if (!this.dispatching) this.dispatch();
+  }
+
+  private dispatch(): void {
+    const next = this.events.shift();
+    this.dispatching = next !== undefined;
+    if (!next) return;
+    const { t, e } = next;
+    const fns = [...(this.listeners.get(t) ?? [])];
+    const step = (): void => {
+      let fn = fns.shift();
+      while (fn && !this.listeners.get(t)!.has(fn)) fn = fns.shift();
+      try {
+        fn?.(e);
+      } finally {
+        if (fns.length > 0) afterMicrotasks(step);
+        else this.dispatch();
+      }
+    };
+    step();
   }
 
   private pump(): void {
@@ -162,6 +193,7 @@ export function createFakeChannelPair(opts: FakeChannelPairOptions = {}): FakeCh
   link.ends.push(a, b);
   if (opts.autoOpen !== false) later(() => link.open(), 0);
   return Object.assign([a, b] as [Channel, Channel], {
+    options: link.opts,
     breakLink: () => link.break(),
     open: () => link.open(),
   });

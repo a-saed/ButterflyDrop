@@ -8,7 +8,7 @@ import { findMember } from "./membership";
 import { parseFrame, type EngineFrame, type SharedFolder } from "./protocol";
 import type { ChunkCache } from "./store";
 import { Downloader, trySend, Uploader, type PeerLink } from "./transfer";
-import type { DeviceId, Entry } from "./types";
+import type { DeviceId, Entry, FolderRecord } from "./types";
 
 /** How far ahead of our clock our own version counter may be in a peer's entry. */
 const MAX_AHEAD_MS = 24 * 60 * 60 * 1000;
@@ -217,7 +217,7 @@ export class PeerSession {
     const { record } = x.runner;
 
     if (f.t === "INDEX") {
-      if (f.entries.some((e) => this.isForged(e, record.lastStamp))) {
+      if (f.entries.some((e) => this.isForged(e, record))) {
         return this.fail("it sent a version of ours that we never made");
       }
       return x.receive(f);
@@ -249,12 +249,11 @@ export class PeerSession {
   }
 
   /**
-   * Only we issue our own version component. Taking a huge one over would leave us no higher number for
-   * our next edits. After a lost database ours may be unknown, but it still came from a clock.
+   * Only we issue the component of our own epoch. Taking a huge one over would leave us no higher number for
+   * our next edits. The record may be a little behind, hence the clock.
    */
-  private isForged({ vv }: Entry, lastStamp: number): boolean {
-    const { me, now } = this.host;
-    return Object.hasOwn(vv, me) && vv[me] > Math.max(lastStamp, now() + MAX_AHEAD_MS);
+  private isForged({ vv }: Entry, { epoch, lastStamp }: FolderRecord): boolean {
+    return Object.hasOwn(vv, epoch) && vv[epoch] > Math.max(lastStamp, this.host.now() + MAX_AHEAD_MS);
   }
 
   private async updateExchanges(): Promise<void> {
