@@ -866,6 +866,61 @@ describe("review findings", () => {
     allUpToDate(rig, F);
   });
 
+  it("reloading the folders while a cursor is being read loses nothing", async () => {
+    const { rig, F, stores } = await sharedFolder(2);
+    stores[1].userWrite("from-1.txt", "1");
+    await rig.run(rig.devices[1].engine.scan(F));
+    const { db, engine } = rig.devices[1];
+    const cursors = gate(db, "getCursor");
+    rig.connect(0, 1);
+    await rig.until(() => cursors.calls.length > 0 && framesOf(rig, 0, "INDEX_REQ").length > 0);
+    await rig.elapse(50);
+    await rig.run(engine.createFolder("Other"));
+    cursors.open();
+    await rig.settle();
+    rig.expectConverged(F);
+    expect(stores[0].files().size).toBe(1);
+    allUpToDate(rig, F);
+  });
+
+  it.each([1, 3])("a link replaced %i times while an index batch is being saved goes on where that ends", async (times) => {
+    const { rig, F, stores, scan } = await syncedFolder(2, { "a.txt": "a" });
+    const receives = gate(rig.devices[1].db, "receive");
+    stores[0].userWrite("b.txt", "b");
+    await scan(0);
+    await rig.until(() => receives.calls.length > 0);
+    for (let i = 0; i < times; i++) rig.connect(0, 1);
+    await rig.elapse(100);
+    receives.open();
+    await rig.settle();
+    rig.expectConverged(F);
+    allUpToDate(rig, F);
+  });
+
+  it.each([false, true])("a request that comes before its exchange is kept, unless the member was removed (%s)", async (removed) => {
+    const { rig, F, stores, scan } = await sharedFolder(2);
+    stores[0].userWrite("a.txt", "a");
+    await scan(0);
+    const { engine, db } = rig.devices[0];
+    const peerId = rig.devices[1].id;
+    const sent: EngineFrame[] = [];
+    const [channel] = createFakeChannelPair();
+    await rig.elapse(5);
+    engine.peerUp({ peerId, channel, send: (f) => sent.push(f) });
+    const { epoch, headSeq } = (await rig.run(db.getFolder(F)))!;
+    rig.inject(1, 0, { t: "INDEX_REQ", folderId: F, epoch, sinceSeq: 0 });
+    rig.inject(1, 0, { t: "SYNCED", folderId: F, epoch, withSeq: headSeq });
+    await rig.settle();
+    if (removed) {
+      await setMember(rig, 0, F, 1, false);
+      await setMember(rig, 0, F, 1, true);
+    }
+    rig.inject(1, 0, { t: "HELLO", protocol: 2, folders: [{ folderId: F, epoch: randomB64url(16), headSeq: 0 }] });
+    await rig.settle();
+    expect(sent.filter((f) => f.t === "INDEX")).toHaveLength(removed ? 0 : 1);
+    expect(status(rig, 0, F).state).toBe(removed ? "syncing" : "up-to-date");
+  });
+
   it("nothing more is asked of a removed member, and another takes over", async () => {
     const { rig, F, stores } = await syncedFolder(3, { "a.txt": "a" }, { bytesPerMs: 2000, latencyMs: 5 });
     rig.disconnect(1, 2);

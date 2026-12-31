@@ -58,11 +58,11 @@ export class FolderRunner {
   store: LocalStore | null = null;
   /** The last scan, or an apply, failed as a whole: the folder can't be read or its index can't be written. */
   storeFailed = false;
-  /** Counts the records taken over from outside, each of which may have changed who is a member. */
-  membershipChanges = 0;
 
   private readonly host: RunnerHost;
   private readonly db: FolderDb;
+  /** How often each device became or ceased to be a member here. */
+  private readonly membershipChanges = new Map<DeviceId, number>();
   private readonly exchanges = new Map<DeviceId, Exchange>();
   private readonly lane = new Lane();
   private jobs = 0;
@@ -125,14 +125,23 @@ export class FolderRunner {
 
   /** Whether folder frames may go to and from `peerId`. Not before the store is open: we could serve nothing. */
   sharesWith(peerId: DeviceId): boolean {
+    return this.store !== null && this.hasMember(peerId);
+  }
+
+  /** Whether we and `peerId` are both active members. */
+  hasMember(peerId: DeviceId): boolean {
     const { record } = this;
     return (
       !this.stopped &&
-      this.store !== null &&
       record.status === "active" &&
       isActiveMember(record, this.host.me) &&
       isActiveMember(record, peerId)
     );
+  }
+
+  /** Another number than before means that `hasMember(peerId)` has changed, even if it has changed back. */
+  membershipOf(peerId: DeviceId): number {
+    return this.membershipChanges.get(peerId) ?? 0;
   }
 
   /** Whether a chunk still has to be fetched for this folder. */
@@ -143,7 +152,8 @@ export class FolderRunner {
   /** Takes over a record written outside this runner, and at once ends the exchanges it no longer allows. */
   setRecord(record: FolderRecord): void {
     const { headSeq, lastStamp } = this.record;
-    this.membershipChanges++;
+    const ids = new Set([...this.record.members, ...record.members].map((m) => m.deviceId));
+    const members = [...ids].filter((id) => this.hasMember(id));
     this.record = {
       ...record,
       // A commit may have finished after `record` was read.
@@ -151,6 +161,9 @@ export class FolderRunner {
       lastStamp: Math.max(lastStamp, record.lastStamp),
       emptied: this.record.emptied,
     };
+    for (const id of ids) {
+      if (members.includes(id) !== this.hasMember(id)) this.membershipChanges.set(id, this.membershipOf(id) + 1);
+    }
     this.endExchanges();
     this.changed();
   }

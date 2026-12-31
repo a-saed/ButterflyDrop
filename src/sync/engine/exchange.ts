@@ -136,47 +136,43 @@ export class Exchange {
 
   private async pump(): Promise<void> {
     try {
-      await this.sendJournal();
-    } finally {
-      // In the same step as the last look at `again`, so that no wake falls in between.
-      this.pumping = false;
-    }
-  }
+      while (this.again && !this.closed) {
+        this.again = false;
+        const { folderId } = this.runner;
+        const request = this.requests;
+        // In this order: a row that has left its place by the time the journal is read is then found at its new one.
+        const folder = await this.o.db.getFolder(folderId);
+        const rows = await this.o.db.journal(folderId, this.sentUpTo!, JOURNAL_PAGE);
+        if (!folder || this.closed) return;
+        if (rows.length === JOURNAL_PAGE || request !== this.requests) this.again = true;
+        if (request !== this.requests) continue;
 
-  private async sendJournal(): Promise<void> {
-    while (this.again && !this.closed) {
-      this.again = false;
-      const { folderId } = this.runner;
-      const request = this.requests;
-      // In this order: a row that has left its place by the time the journal is read is then found at its new one.
-      const folder = await this.o.db.getFolder(folderId);
-      const rows = await this.o.db.journal(folderId, this.sentUpTo!, JOURNAL_PAGE);
-      if (!folder || this.closed) return;
-      if (rows.length === JOURNAL_PAGE || request !== this.requests) this.again = true;
-      if (request !== this.requests) continue;
-
-      const head = Math.max(folder.headSeq, rows.at(-1)?.localSeq ?? 0);
-      const batches: LocalRow[][] = batchEntries(rows);
-      // Rows at the end of the journal may have been pruned; the peer still has to reach its end.
-      if (!batches.length && head > this.sentUpTo!) batches.push([]);
-      for (const [i, batch] of batches.entries()) {
-        await this.room();
-        if (this.closed || !this.runner.sharesWith(this.peerId)) return;
-        if (request !== this.requests) break;
-        const atEnd = i === batches.length - 1 && rows.length < JOURNAL_PAGE;
-        const toSeq = atEnd ? head : batch.at(-1)!.localSeq;
-        const sent = this.send({
-          t: "INDEX",
-          folderId,
-          epoch: folder.epoch,
-          fromSeq: this.sentUpTo! + 1,
-          toSeq,
-          headSeq: head,
-          entries: batch.map((r) => r.entry),
-        });
-        if (!sent) return;
-        this.sentUpTo = toSeq;
+        const head = Math.max(folder.headSeq, rows.at(-1)?.localSeq ?? 0);
+        const batches: LocalRow[][] = batchEntries(rows);
+        // Rows at the end of the journal may have been pruned; the peer still has to reach its end.
+        if (!batches.length && head > this.sentUpTo!) batches.push([]);
+        for (const [i, batch] of batches.entries()) {
+          await this.room();
+          if (this.closed || !this.runner.sharesWith(this.peerId)) return;
+          if (request !== this.requests) break;
+          const atEnd = i === batches.length - 1 && rows.length < JOURNAL_PAGE;
+          const toSeq = atEnd ? head : batch.at(-1)!.localSeq;
+          const sent = this.send({
+            t: "INDEX",
+            folderId,
+            epoch: folder.epoch,
+            fromSeq: this.sentUpTo! + 1,
+            toSeq,
+            headSeq: head,
+            entries: batch.map((r) => r.entry),
+          });
+          if (!sent) return;
+          this.sentUpTo = toSeq;
+        }
       }
+    } finally {
+      // Here and not in a caller: a wake between the last look at `again` and this would be lost.
+      this.pumping = false;
     }
   }
 

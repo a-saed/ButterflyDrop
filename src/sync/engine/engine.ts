@@ -4,7 +4,7 @@ import { FolderRunner, type FolderStatus } from "./folderRunner";
 import { Lane } from "./lane";
 import { isActiveMember } from "./membership";
 import type { EngineFrame } from "./protocol";
-import { PeerSession } from "./session";
+import { PeerSession, type SessionHost } from "./session";
 import type { ChunkCache, LocalStore } from "./store";
 import type { PeerLink } from "./transfer";
 import type { DeviceId, FolderRecord, Hash } from "./types";
@@ -94,8 +94,9 @@ export class SyncEngine {
   /** The link's channel must be open. */
   peerUp(link: PeerLink): void {
     if (this.state === "stopped" || link.channel.readyState !== "open") return;
-    this.sessions.get(link.peerId)?.close();
-    const session = new PeerSession(link, {
+    const previous = this.sessions.get(link.peerId);
+    previous?.close();
+    const host: SessionHost = {
       me: this.o.me,
       now: this.now,
       db: this.o.db,
@@ -108,7 +109,8 @@ export class SyncEngine {
       runners: this.runners,
       chunkSaved: (hash, received) => this.chunkSaved(hash, received),
       sessionClosed: (session) => this.sessionClosed(session),
-    });
+    };
+    const session = new PeerSession(link, host, previous);
     this.sessions.set(link.peerId, session);
     if (this.state !== "running") return;
     session.announce();

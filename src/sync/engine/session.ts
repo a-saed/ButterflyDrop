@@ -11,6 +11,10 @@ import type { DeviceId, Entry } from "./types";
 const MAX_AHEAD_MS = 24 * 60 * 60 * 1000;
 
 type Claim = { epoch: string; headSeq: number };
+type IndexReq = Extract<EngineFrame, { t: "INDEX_REQ" }>;
+type Synced = Extract<EngineFrame, { t: "SYNCED" }>;
+/** Void once the runner or the peer's membership is another. */
+type Early = { runner: FolderRunner; membership: number; request?: IndexReq; ack?: Synced };
 
 export interface SessionHost {
   me: DeviceId;
@@ -36,9 +40,12 @@ export class PeerSession {
   private readonly exchanges = new Map<string, Exchange>();
   /** The folders in the peer's last HELLO. Kept because we may join one of them later. */
   private claims = new Map<string, Claim>();
+  /** The last of each kind that came for a folder before its exchange was there. */
+  private readonly early = new Map<string, Early>();
   private readonly onChannelClose = () => this.close();
 
-  constructor(link: PeerLink, host: SessionHost) {
+  /** `previous`: the peer's last session. Its last frame may still be moving the cursors this one starts from. */
+  constructor(link: PeerLink, host: SessionHost, previous?: PeerSession) {
     this.link = link;
     this.host = host;
     const { peerId, channel } = link;
@@ -62,6 +69,11 @@ export class PeerSession {
       onStale: (folderId) => void host.runners.get(folderId)?.scan(),
     });
     channel.addEventListener("close", this.onChannelClose);
+    if (previous) {
+      // Not through `enqueue`, which skips the wait if this session ends first: the next one relies on it too.
+      this.queued++;
+      void this.queue.run(() => previous.drained()).finally(() => this.queued--);
+    }
   }
 
   /** What is going on now, for `SyncEngine.pendingWork`. */
@@ -149,7 +161,11 @@ export class PeerSession {
     }
     if (f.t !== "INDEX_REQ" && f.t !== "INDEX" && f.t !== "SYNCED") return;
     const x = this.exchanges.get(f.folderId);
-    if (!x || !x.runner.sharesWith(this.link.peerId)) return;
+    if (!x) {
+      if (f.t !== "INDEX") this.keepEarly(f);
+      return;
+    }
+    if (!x.runner.sharesWith(this.link.peerId)) return;
     const { record } = x.runner;
 
     if (f.t === "INDEX") {
@@ -180,7 +196,7 @@ export class PeerSession {
 
   private async updateExchanges(): Promise<void> {
     const { peerId } = this.link;
-    const { runners, db } = this.host;
+    const { runners } = this.host;
     for (const [folderId, x] of [...this.exchanges]) {
       const claim = this.claims.get(folderId);
       const current = claim?.epoch === x.epoch && runners.get(folderId) === x.runner && x.runner.sharesWith(peerId);
@@ -188,32 +204,65 @@ export class PeerSession {
       else this.endExchange(folderId);
     }
 
-    for (const [folderId, { epoch, headSeq }] of this.claims) {
-      if (this.exchanges.has(folderId) || !runners.get(folderId)?.sharesWith(peerId)) continue;
-      const change = runners.get(folderId)!.membershipChanges;
+    for (const [folderId, claim] of this.claims) {
+      if (this.exchanges.has(folderId)) continue;
+      await this.openExchange(folderId, claim);
+      if (this.closed) return;
+    }
+  }
+
+  private async openExchange(folderId: string, { epoch, headSeq }: Claim): Promise<void> {
+    const { peerId } = this.link;
+    const { runners, db } = this.host;
+    const runner = runners.get(folderId);
+    // If that changes, the engine announces the folder, which brings us back here.
+    const isShared = () => !this.closed && runners.get(folderId) === runner && runner?.sharesWith(peerId);
+    if (!runner || !isShared()) return;
+
+    let since: number;
+    let membership: number;
+    do {
+      membership = runner.membershipOf(peerId);
       const cursor = await db.getCursor(folderId, peerId);
       // Past its end: the peer has lost a part of its journal that we had seen.
       const known = cursor.epoch === epoch && cursor.receivedUpTo <= headSeq;
       if (!known) await db.resetCursor(folderId, peerId, epoch);
-      const runner = runners.get(folderId);
-      if (this.closed) return;
-      // Removed meanwhile, maybe added again: the cursor may be reset. The engine announces every change, which
-      // brings us back here.
-      if (!runner?.sharesWith(peerId) || runner.membershipChanges !== change) continue;
-      const x = new Exchange({
-        link: this.link,
-        db,
-        runner,
-        downloader: this.downloader,
-        epoch,
-        head: headSeq,
-        since: known ? cursor.receivedUpTo : 0,
-        onBroken: (error) => this.abort(error),
-        onEnd: () => this.endExchange(folderId),
-      });
-      this.exchanges.set(folderId, x);
-      runner.attach(x);
-    }
+      if (!isShared()) return;
+      since = known ? cursor.receivedUpTo : 0;
+      // Removed and added again meanwhile: that has reset the cursor.
+    } while (membership !== runner.membershipOf(peerId));
+
+    const x = new Exchange({
+      link: this.link,
+      db,
+      runner,
+      downloader: this.downloader,
+      epoch,
+      head: headSeq,
+      since,
+      onBroken: (error) => this.abort(error),
+      onEnd: () => this.endExchange(folderId),
+    });
+    this.exchanges.set(folderId, x);
+    runner.attach(x);
+
+    const early = this.early.get(folderId);
+    this.early.delete(folderId);
+    if (early?.runner !== runner || early.membership !== membership) return;
+    for (const f of [early.request, early.ack]) if (f) await this.handle(f);
+  }
+
+  /** The peer says these only once per link, so they must not be lost if our side is not ready yet. */
+  private keepEarly(f: IndexReq | Synced): void {
+    const { peerId } = this.link;
+    const runner = this.host.runners.get(f.folderId);
+    if (!runner?.hasMember(peerId)) return;
+    const membership = runner.membershipOf(peerId);
+    const held = this.early.get(f.folderId);
+    const early: Early = held?.runner === runner && held.membership === membership ? held : { runner, membership };
+    if (f.t === "INDEX_REQ") early.request = f;
+    else early.ack = f;
+    this.early.set(f.folderId, early);
   }
 
   private endExchange(folderId: string): void {
