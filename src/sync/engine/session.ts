@@ -190,13 +190,16 @@ export class PeerSession {
 
     for (const [folderId, { epoch, headSeq }] of this.claims) {
       if (this.exchanges.has(folderId) || !runners.get(folderId)?.sharesWith(peerId)) continue;
+      const change = runners.get(folderId)!.membershipChanges;
       const cursor = await db.getCursor(folderId, peerId);
       // Past its end: the peer has lost a part of its journal that we had seen.
       const known = cursor.epoch === epoch && cursor.receivedUpTo <= headSeq;
       if (!known) await db.resetCursor(folderId, peerId, epoch);
       const runner = runners.get(folderId);
       if (this.closed) return;
-      if (!runner?.sharesWith(peerId)) continue;
+      // Removed meanwhile, maybe added again: the cursor may be reset. The engine announces every change, which
+      // brings us back here.
+      if (!runner?.sharesWith(peerId) || runner.membershipChanges !== change) continue;
       const x = new Exchange({
         link: this.link,
         db,
@@ -206,6 +209,7 @@ export class PeerSession {
         head: headSeq,
         since: known ? cursor.receivedUpTo : 0,
         onBroken: (error) => this.abort(error),
+        onEnd: () => this.endExchange(folderId),
       });
       this.exchanges.set(folderId, x);
       runner.attach(x);
@@ -220,6 +224,7 @@ export class PeerSession {
     if (claim?.epoch === x.epoch) claim.headSeq = Math.max(claim.headSeq, x.head);
     this.exchanges.delete(folderId);
     x.closed = true;
+    x.downloader.want(folderId, []);
     x.runner.detach(x);
   }
 }

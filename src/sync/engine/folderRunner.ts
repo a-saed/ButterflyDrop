@@ -1,17 +1,18 @@
-import { applyPending, type ApplyResult } from "./applier";
+import { applyPending } from "./applier";
+import { ChunkNeeds, keyOf, type Missing } from "./chunkNeeds";
 import type { Exchange } from "./exchange";
 import type { FolderDb } from "./folderDb";
 import { Lane } from "./lane";
 import { isActiveMember } from "./membership";
 import { countMissingFiles, EMPTIED_MIN_FILES, scanFolder } from "./scanner";
 import type { ChunkCache, LocalStore } from "./store";
-import { FAILURE_MEMORY_MS, type ChunkFailure } from "./transfer";
-import type { ChunkRef, DeviceId, FolderRecord, Hash, PendingRow } from "./types";
+import type { ChunkFailure } from "./transfer";
+import type { DeviceId, FolderRecord, Hash, PendingRow } from "./types";
 
 const MAX_RESCANS = 3;
-const RATE_WINDOW_MS = 2000;
 /** An apply looks at every pending row, so it waits for news about this share of them, or for the timer. */
 const APPLY_SHARE = 1 / 4;
+const APPLY_MIN_WAIT_MS = 1000;
 const APPLY_MS_PER_ROW = 2;
 const APPLY_MAX_WAIT_MS = 10_000;
 
@@ -25,6 +26,8 @@ export interface FolderStatus {
   bytesRemaining: number;
   bytesPerSec: number;
   errors: { path: string; message: string }[];
+  /** Files here that the last scan could not read, or whose names can't be synced. They don't change `state`. */
+  skipped: string[];
   conflicts: string[];
   peers: { deviceId: DeviceId; state: "disconnected" | "exchanging-index" | "transferring" | "up-to-date" }[];
 }
@@ -45,16 +48,6 @@ export interface RunnerHost {
   storagePaused(): boolean;
 }
 
-/** A file that waits for chunks, as one peer offers it. */
-interface WaitingFile {
-  key: string;
-  path: string;
-  peerId: DeviceId;
-  chunksLeft: number;
-}
-
-const keyOf = ({ peerId, entry }: PendingRow) => `${peerId}:${entry.path}`;
-
 class StoppedError extends Error {
   override name = "StoppedError";
 }
@@ -65,6 +58,8 @@ export class FolderRunner {
   store: LocalStore | null = null;
   /** The last scan, or an apply, failed as a whole: the folder can't be read or its index can't be written. */
   storeFailed = false;
+  /** Counts the records taken over from outside, each of which may have changed who is a member. */
+  membershipChanges = 0;
 
   private readonly host: RunnerHost;
   private readonly db: FolderDb;
@@ -72,6 +67,8 @@ export class FolderRunner {
   private readonly lane = new Lane();
   private jobs = 0;
   private stopped = false;
+  private readonly whenStopped: Promise<never>;
+  private setStopped!: (reason: StoppedError) => void;
   /** Since this runner started; before that, the index says nothing about the store. */
   private scanned = false;
   private queuedScan: Promise<void> | undefined;
@@ -88,18 +85,20 @@ export class FolderRunner {
 
   /** As the last apply left them. */
   private rows = new Map<string, PendingRow>();
-  private waitingFiles: WaitingFile[] = [];
-  private readonly waiting = new Map<Hash, { size: number; files: WaitingFile[] }>();
-  private readonly failures = new Map<Hash, Map<DeviceId, { at: number; reason: ChunkFailure }>>();
-  private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Our position in a peer's journal has advanced since the rows were last listed. */
+  private unreviewed = false;
+  private readonly needs: ChunkNeeds;
   private markQueued = false;
   private storageFull = false;
   private readonly conflicts = new Set<string>();
-  private received: { at: number; bytes: number }[] = [];
+  private skipped: string[] = [];
 
   constructor(record: FolderRecord, host: RunnerHost) {
     this.record = record;
     this.host = host;
+    this.needs = new ChunkNeeds(host.now, () => this.poke(0, true));
+    this.whenStopped = new Promise((_, reject) => (this.setStopped = reject));
+    this.whenStopped.catch(() => {});
     const { db } = host;
     this.db = {
       ...db,
@@ -138,12 +137,13 @@ export class FolderRunner {
 
   /** Whether a chunk still has to be fetched for this folder. */
   awaits(hash: Hash): boolean {
-    return this.waiting.has(hash);
+    return this.needs.has(hash);
   }
 
-  /** Takes over a record written outside this runner. */
-  async setRecord(record: FolderRecord): Promise<void> {
+  /** Takes over a record written outside this runner, and at once ends the exchanges it no longer allows. */
+  setRecord(record: FolderRecord): void {
     const { headSeq, lastStamp } = this.record;
+    this.membershipChanges++;
     this.record = {
       ...record,
       // A commit may have finished after `record` was read.
@@ -151,8 +151,12 @@ export class FolderRunner {
       lastStamp: Math.max(lastStamp, record.lastStamp),
       emptied: this.record.emptied,
     };
-    await this.forgetFormerMembers();
+    this.endExchanges();
     this.changed();
+  }
+
+  private endExchanges(): void {
+    for (const x of [...this.exchanges.values()]) if (!this.sharesWith(x.peerId)) x.end();
   }
 
   /** What a former member offered can no longer be fetched and must not hold the folder back. */
@@ -195,15 +199,17 @@ export class FolderRunner {
   detach(x: Exchange): void {
     if (this.exchanges.get(x.peerId) !== x) return;
     this.exchanges.delete(x.peerId);
-    for (const byPeer of this.failures.values()) byPeer.delete(x.peerId);
-    if (this.exchanges.size === 0) {
-      clearTimeout(this.retryTimer);
-      this.received = [];
-      this.storageFull = false;
-    }
+    this.needs.dropPeer(x.peerId);
+    if (this.exchanges.size === 0) this.storageFull = false;
     // Also in place of an apply that was waiting for more to arrive.
     this.poke(0, true);
     this.changed();
+  }
+
+  /** A peer's index has brought `rows` pending rows, or just a new position. */
+  indexReceived(rows: number): void {
+    this.unreviewed = true;
+    this.poke(rows);
   }
 
   /** Something may now be applicable: `news` rows or files, or, with `now`, anything. */
@@ -218,7 +224,7 @@ export class FolderRunner {
     if (now || this.exchanges.size === 0 || this.news >= this.rows.size * APPLY_SHARE) {
       this.queueApply();
     } else {
-      const wait = Math.min(APPLY_MAX_WAIT_MS, this.rows.size * APPLY_MS_PER_ROW);
+      const wait = Math.min(APPLY_MAX_WAIT_MS, Math.max(APPLY_MIN_WAIT_MS, this.rows.size * APPLY_MS_PER_ROW));
       this.applyTimer ??= setTimeout(() => this.queueApply(), wait);
     }
   }
@@ -226,15 +232,10 @@ export class FolderRunner {
   /** A chunk is in the cache. `received`: it has just come from a peer. */
   chunkSaved(hash: Hash, received: boolean): void {
     if (this.applying) this.savedMeanwhile.add(hash);
-    this.failures.delete(hash);
-    const chunk = this.waiting.get(hash);
-    if (!chunk) return;
-    this.waiting.delete(hash);
+    const completed = this.needs.saved(hash, received);
+    if (completed === null) return;
     this.storageFull = false;
-    if (received) this.received.push({ at: this.host.now(), bytes: chunk.size });
-    let completed = 0;
-    for (const file of chunk.files) if (--file.chunksLeft === 0) completed++;
-    if (completed) this.poke(completed, this.waiting.size === 0);
+    if (completed) this.poke(completed, this.needs.none);
     this.changed();
   }
 
@@ -246,9 +247,7 @@ export class FolderRunner {
       this.changed();
       return;
     }
-    const byPeer = this.failures.get(hash) ?? new Map();
-    this.failures.set(hash, byPeer.set(peerId, { at: this.host.now(), reason }));
-    this.scheduleRetry();
+    this.needs.failed(hash, peerId, reason);
     if (this.markQueued) return;
     this.markQueued = true;
     void this.job(() => {
@@ -269,13 +268,14 @@ export class FolderRunner {
     return out;
   }
 
-  /** Resolves when nothing touches the store or the index any more. */
+  /** Resolves when nothing writes to the store or the index any more. */
   async stop(): Promise<void> {
     this.stopped = true;
+    this.setStopped(new StoppedError());
+    this.endExchanges();
     clearTimeout(this.applyTimer);
-    clearTimeout(this.retryTimer);
     this.applyTimer = undefined;
-    this.waiting.clear();
+    this.needs.clear();
     await this.lane.run(async () => {});
   }
 
@@ -296,8 +296,8 @@ export class FolderRunner {
           ? "errors"
           : undefined;
 
-    let bytesRemaining = 0;
-    for (const { size } of this.waiting.values()) bytesRemaining += size;
+    // A row of an absent peer counts too: we know of a file that we don't have.
+    const settled = !this.rows.size && !this.unreviewed && connected.every((p) => p.state === "up-to-date");
     const status: FolderStatus = {
       folderId: this.folderId,
       name: record.name,
@@ -305,13 +305,14 @@ export class FolderRunner {
         ? "attention"
         : !connected.length
           ? "offline"
-          : connected.every((p) => p.state === "up-to-date")
+          : settled
             ? "up-to-date"
             : "syncing",
-      filesRemaining: new Set(this.waitingFiles.map((f) => f.path)).size,
-      bytesRemaining,
-      bytesPerSec: this.bytesPerSec(),
+      filesRemaining: this.needs.filesRemaining,
+      bytesRemaining: this.needs.bytesRemaining,
+      bytesPerSec: this.exchanges.size ? this.needs.bytesPerSec : 0,
       errors: [...errors].map(([path, message]) => ({ path, message })),
+      skipped: [...this.skipped],
       conflicts: [...this.conflicts],
       peers,
     };
@@ -324,12 +325,6 @@ export class FolderRunner {
     if (!x) return "disconnected";
     if (!x.indexComplete) return "exchanging-index";
     return x.settled && x.acked >= this.record.headSeq ? "up-to-date" : "transferring";
-  }
-
-  private bytesPerSec(): number {
-    const since = this.host.now() - RATE_WINDOW_MS;
-    this.received = this.waiting.size ? this.received.filter(({ at }) => at > since) : [];
-    return this.received.reduce((sum, { bytes }) => sum + bytes, 0) / (RATE_WINDOW_MS / 1000);
   }
 
   private checkRunning(): void {
@@ -369,8 +364,7 @@ export class FolderRunner {
   private async scanNow(allowEmpty = false): Promise<void> {
     try {
       if (!this.store) {
-        const opened = await this.host.openStore(this.folderId);
-        this.checkRunning();
+        const opened = await Promise.race([this.host.openStore(this.folderId), this.whenStopped]);
         this.store = opened;
         this.host.opened();
       }
@@ -385,6 +379,7 @@ export class FolderRunner {
         await this.setEmptied(false);
       }
       const result = await scanFolder(folderId, { db, store: this.untilStopped(store), me, now, settle, allowEmpty });
+      if (!result.emptied) this.skipped = result.skipped;
       if (result.emptied !== !!this.record.emptied) await this.setEmptied(result.emptied);
       this.scanned = true;
       this.storeFailed = false;
@@ -446,7 +441,8 @@ export class FolderRunner {
     } finally {
       this.applying = false;
     }
-    if (this.news || this.applyAgain) this.poke(0, this.applyAgain);
+    // Also for a position that advanced during the review: the peer waits for our acknowledgement.
+    if (this.news || this.applyAgain || (this.unreviewed && this.mayApply)) this.poke(0, this.applyAgain);
   }
 
   private get mayApply(): boolean {
@@ -454,7 +450,7 @@ export class FolderRunner {
   }
 
   /** null if the folder is paused. */
-  private async applyRounds(): Promise<ApplyResult["missing"] | null> {
+  private async applyRounds(): Promise<Missing | null> {
     const { me, now, settle, cache } = this.host;
     for (let rescans = 0; ; rescans++) {
       if (!this.mayApply) return null;
@@ -472,7 +468,7 @@ export class FolderRunner {
   }
 
   /** Rows that neither scans nor chunks can help. */
-  private async markBusy(before: PendingRow[], missing: ApplyResult["missing"]): Promise<void> {
+  private async markBusy(before: PendingRow[], missing: Missing): Promise<void> {
     const waiting = new Set(missing.map(({ row }) => keyOf(row)));
     const known = new Set(before.map(keyOf));
     for (const row of await this.db.listPending(this.folderId)) {
@@ -483,12 +479,14 @@ export class FolderRunner {
   }
 
   /** After an apply: what is left, what peers may be told, and what to ask them for. */
-  private async review(missing: ApplyResult["missing"]): Promise<void> {
+  private async review(missing: Missing): Promise<void> {
     // Read before the rows: what arrives in between must not be acknowledged.
     const upTo = new Map([...this.exchanges.values()].map((x) => [x, x.received]));
+    this.unreviewed = false;
     const rows = await this.db.listPending(this.folderId);
     this.rows = new Map(rows.map((r) => [keyOf(r), r]));
-    this.setWaiting(missing);
+    this.news += this.needs.replace(missing, this.savedMeanwhile);
+    if (this.needs.none) this.storageFull = false;
     await this.markUnavailable();
     for (const path of this.conflicts) {
       const row = await this.db.getRow(this.folderId, path);
@@ -501,77 +499,22 @@ export class FolderRunner {
       x.settled = x.received === seq;
       x.acknowledge(seq);
     }
-    if (!this.host.storagePaused()) this.requestChunks(missing);
-    this.scheduleRetry();
-  }
-
-  private setWaiting(missing: ApplyResult["missing"]): void {
-    this.waiting.clear();
-    this.waitingFiles = [];
-    for (const { row, chunks } of missing) {
-      const { peerId, entry } = row;
-      const left = chunks.filter((c) => !this.savedMeanwhile.has(c.hash));
-      const file: WaitingFile = { key: keyOf(row), path: entry.path, peerId, chunksLeft: left.length };
-      this.waitingFiles.push(file);
-      if (!left.length) this.news++;
-      for (const { hash, size } of left) {
-        const chunk = this.waiting.get(hash);
-        if (chunk) chunk.files.push(file);
-        else this.waiting.set(hash, { size, files: [file] });
-      }
-    }
-    for (const hash of this.failures.keys()) if (!this.waiting.has(hash)) this.failures.delete(hash);
-    if (!this.waiting.size) this.storageFull = false;
-  }
-
-  private requestChunks(missing: ApplyResult["missing"]): void {
-    const wants = new Map<Exchange, Map<Hash, ChunkRef>>();
-    for (const x of this.exchanges.values()) wants.set(x, new Map());
-    for (const { row, chunks } of missing) {
-      const x = this.exchanges.get(row.peerId);
-      if (x) for (const ref of chunks) if (this.waiting.has(ref.hash)) wants.get(x)!.set(ref.hash, ref);
-    }
-
-    const now = this.host.now();
-    for (const byPeer of this.failures.values()) {
-      // Forgotten by the downloader too, so it asks for these again now.
-      for (const f of byPeer.values()) if (now - f.at >= FAILURE_MEMORY_MS) f.at = now;
-    }
-    // Every peer gets all it offers, but starts at another place, so that a fast one is not held up by a slow
-    // one and few chunks are fetched twice.
-    const offering = [...wants.values()].filter((refs) => refs.size > 0);
-    for (const [x, refs] of wants) {
-      const list = [...refs.values()];
-      const start = refs.size ? Math.floor((offering.indexOf(refs) * list.length) / offering.length) : 0;
-      x.downloader.want(this.folderId, [...list.slice(start), ...list.slice(0, start)]);
+    this.needs.renewRetries();
+    if (this.host.storagePaused()) return;
+    for (const [peerId, refs] of this.needs.wants(missing, this.exchanges.keys())) {
+      this.exchanges.get(peerId)!.downloader.want(this.folderId, refs);
     }
   }
 
-  /** Puts an error on the files with a chunk that every connected peer offering it has failed to supply. */
+  /** Puts an error on the files that no connected peer can supply. */
   private async markUnavailable(): Promise<void> {
     const marked: PendingRow[] = [];
-    for (const [hash, byPeer] of [...this.failures]) {
-      const files = (this.waiting.get(hash)?.files ?? []).filter((f) => this.exchanges.has(f.peerId));
-      if (!files.every((f) => byPeer.has(f.peerId))) continue;
-      for (const { key, peerId } of files) {
-        const row = this.rows.get(key);
-        if (!row || row.error !== undefined) continue;
-        const damaged = byPeer.get(peerId)?.reason === "corrupt";
-        row.error = damaged ? "The file arrives damaged" : "The other device can't provide this file right now";
-        marked.push(row);
-      }
+    for (const { key, message } of this.needs.unavailable(this.exchanges)) {
+      const row = this.rows.get(key);
+      if (!row || row.error !== undefined) continue;
+      row.error = message;
+      marked.push(row);
     }
     for (const row of marked) await this.db.setPendingError(row, row.error);
-  }
-
-  private scheduleRetry(): void {
-    clearTimeout(this.retryTimer);
-    if (this.stopped || !this.exchanges.size) return;
-    let oldest = Infinity;
-    for (const byPeer of this.failures.values()) for (const { at } of byPeer.values()) oldest = Math.min(oldest, at);
-    if (oldest === Infinity) return;
-    // `now` may be a wall clock that was changed.
-    const wait = Math.min(FAILURE_MEMORY_MS, Math.max(1000, oldest + FAILURE_MEMORY_MS - this.host.now()));
-    this.retryTimer = setTimeout(() => this.poke(0, true), wait);
   }
 }

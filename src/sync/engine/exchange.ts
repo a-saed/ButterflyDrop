@@ -21,6 +21,8 @@ export interface ExchangeOptions {
   since: number;
   /** The index could not be read, so the peer would miss changes. */
   onBroken: (error: unknown) => void;
+  /** Must close and detach this exchange. */
+  onEnd: () => void;
 }
 
 /** One folder shared with one connected peer: both journals' positions, and the pump that sends ours. */
@@ -88,7 +90,7 @@ export class Exchange {
     this.received = toSeq;
     this.head = Math.max(this.head, f.headSeq);
     this.settled = false;
-    this.runner.poke(entries.length);
+    this.runner.indexReceived(entries.length);
   }
 
   /** Tells the peer that everything of its journal up to `seq` is applied here. */
@@ -114,10 +116,12 @@ export class Exchange {
     this.pump()
       .catch((error: unknown) => {
         if (!this.closed) this.o.onBroken(error);
-      })
-      .finally(() => {
-        this.pumping = false;
       });
+  }
+
+  /** The folder is no longer shared with this peer. */
+  end(): void {
+    this.o.onEnd();
   }
 
   private request(): void {
@@ -131,6 +135,15 @@ export class Exchange {
   }
 
   private async pump(): Promise<void> {
+    try {
+      await this.sendJournal();
+    } finally {
+      // In the same step as the last look at `again`, so that no wake falls in between.
+      this.pumping = false;
+    }
+  }
+
+  private async sendJournal(): Promise<void> {
     while (this.again && !this.closed) {
       this.again = false;
       const { folderId } = this.runner;
@@ -148,7 +161,7 @@ export class Exchange {
       if (!batches.length && head > this.sentUpTo!) batches.push([]);
       for (const [i, batch] of batches.entries()) {
         await this.room();
-        if (this.closed) return;
+        if (this.closed || !this.runner.sharesWith(this.peerId)) return;
         if (request !== this.requests) break;
         const atEnd = i === batches.length - 1 && rows.length < JOURNAL_PAGE;
         const toSeq = atEnd ? head : batch.at(-1)!.localSeq;

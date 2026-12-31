@@ -24,8 +24,8 @@ export interface RigDevice {
   engine: SyncEngine;
   db: FolderDb;
   cache: MemoryChunkCache;
-  /** Set to make opening a folder's store fail. */
-  failOpen: ((folderId: string) => Error | null) | undefined;
+  /** Runs before a folder's store is opened: may reject, or take its time. */
+  beforeOpen: ((folderId: string) => Promise<void>) | undefined;
   store(folderId: string): MemoryStore;
   /** Drops the device's links and starts a new engine on the same database, stores and cache. */
   restart(): Promise<void>;
@@ -192,8 +192,7 @@ export async function makeRig(n: number, o: FakeChannelPairOptions = {}): Promis
         db,
         cache: device.cache,
         openStore: async (folderId) => {
-          const failure = device.failOpen?.(folderId);
-          if (failure) throw failure;
+          await device.beforeOpen?.(folderId);
           return device.store(folderId);
         },
         now,
@@ -205,7 +204,7 @@ export async function makeRig(n: number, o: FakeChannelPairOptions = {}): Promis
       engine: undefined!,
       db: undefined!,
       cache: new MemoryChunkCache(),
-      failOpen: undefined,
+      beforeOpen: undefined,
       store: (folderId) => {
         let store = stores.get(folderId);
         if (!store) stores.set(folderId, (store = new MemoryStore(now)));

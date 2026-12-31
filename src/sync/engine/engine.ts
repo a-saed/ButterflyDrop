@@ -7,7 +7,7 @@ import type { EngineFrame } from "./protocol";
 import { PeerSession } from "./session";
 import type { ChunkCache, LocalStore } from "./store";
 import type { PeerLink } from "./transfer";
-import type { DeviceId, Hash } from "./types";
+import type { DeviceId, FolderRecord, Hash } from "./types";
 
 export type { FolderStatus } from "./folderRunner";
 
@@ -50,6 +50,9 @@ export class SyncEngine {
   /** Each peer's latest link; an ended session stays, so that its late frames are recognised. */
   private readonly sessions = new Map<DeviceId, PeerSession>();
   private readonly reloads = new Lane();
+  /** What replaced and ended sessions and folders are still finishing. */
+  private readonly endingSessions = new Set<Promise<void>>();
+  private readonly endingRunners = new Map<string, Promise<void>>();
   private state: "new" | "running" | "stopped" = "new";
 
   private storageTimer: ReturnType<typeof setTimeout> | undefined;
@@ -76,11 +79,13 @@ export class SyncEngine {
   async stop(): Promise<void> {
     if (this.state === "stopped") return;
     this.state = "stopped";
-    const sessions = [...this.sessions.values()];
-    for (const session of sessions) session.close();
-    await Promise.all(sessions.map((s) => s.drained()));
-    await Promise.all([...this.runners.values()].map((r) => r.stop()));
-    await this.reloads.run(async () => {});
+    for (const session of [...this.sessions.values()]) session.close();
+    await Promise.all([
+      ...this.endingSessions,
+      ...this.endingRunners.values(),
+      ...[...this.runners.values()].map((r) => r.stop()),
+      this.reloads.run(async () => {}),
+    ]);
     clearTimeout(this.storageTimer);
     this.storageTimer = undefined;
     this.publish();
@@ -102,7 +107,7 @@ export class SyncEngine {
       },
       runners: this.runners,
       chunkSaved: (hash, received) => this.chunkSaved(hash, received),
-      sessionClosed: () => this.sessionClosed(),
+      sessionClosed: (session) => this.sessionClosed(session),
     });
     this.sessions.set(link.peerId, session);
     if (this.state !== "running") return;
@@ -167,26 +172,34 @@ export class SyncEngine {
     await this.runner(folderId).confirmEmptied();
   }
 
-  /** Call after folder records were written to the database, and tell every peer what is shared now. */
+  /**
+   * Call after folder records were written to the database. Once it resolves, nothing goes to former members any
+   * more and the peers have been told what is shared. A folder that was left and joined again starts later, when
+   * its old runner has finished.
+   */
   reloadFolders(): Promise<void> {
     return this.reloads.run(async () => {
       if (this.state !== "running") return;
       const records = new Map((await this.o.db.listFolders()).map((r) => [r.folderId, r]));
+      if (this.state !== "running") return;
+      // First, without waiting for anything: who may no longer get what.
       for (const [folderId, runner] of [...this.runners]) {
         const record = records.get(folderId);
         const active = record?.status === "active" && isActiveMember(record, this.o.me);
-        if (active && record.epoch === runner.record.epoch) continue;
-        this.runners.delete(folderId);
-        await runner.stop();
+        if (active && record.epoch === runner.record.epoch) runner.setRecord(record);
+        else this.endRunner(runner);
       }
-      for (const [folderId, record] of records) {
-        if (record.status !== "active" || !isActiveMember(record, this.o.me)) continue;
-        const runner = this.runners.get(folderId);
-        if (runner) await runner.setRecord(record);
-        else await this.addRunner(folderId);
+      try {
+        for (const [folderId, record] of records) {
+          if (record.status !== "active" || !isActiveMember(record, this.o.me)) continue;
+          if (this.endingRunners.has(folderId)) continue;
+          await (this.runners.get(folderId) ?? this.addRunner(record)).forgetFormerMembers();
+          if (this.state !== "running") return;
+        }
+      } finally {
+        this.announce();
+        this.changed();
       }
-      this.announce();
-      this.changed();
     });
   }
 
@@ -204,6 +217,7 @@ export class SyncEngine {
   pendingWork(): string[] {
     const out = [...this.runners.values()].flatMap((r) => r.work());
     for (const [peerId, session] of this.sessions) out.push(...session.work().map((w) => `${peerId}: ${w}`));
+    for (const folderId of this.endingRunners.keys()) out.push(`ending ${folderId}`);
     if (this.snapshotTimer !== undefined) out.push("a snapshot is due");
     return out;
   }
@@ -214,10 +228,18 @@ export class SyncEngine {
     return runner;
   }
 
-  private async addRunner(folderId: string): Promise<void> {
-    // Read again: stopping an old runner may have taken a while, and it may have committed something.
-    const record = await this.o.db.getFolder(folderId);
-    if (!record || this.state !== "running") return;
+  /** Two runners must never work on one folder, so another one is added only when this one has finished. */
+  private endRunner(runner: FolderRunner): void {
+    const { folderId } = runner;
+    this.runners.delete(folderId);
+    const ended = runner.stop().then(() => {
+      this.endingRunners.delete(folderId);
+      this.reloadFolders().catch((error: unknown) => console.error("[sync] reading the folders failed", error));
+    });
+    this.endingRunners.set(folderId, ended);
+  }
+
+  private addRunner(record: FolderRecord): FolderRunner {
     const { me, db, cache, openStore } = this.o;
     const runner = new FolderRunner(record, {
       me,
@@ -231,9 +253,9 @@ export class SyncEngine {
       storageFailed: () => this.pauseRequests(),
       storagePaused: () => this.storageTimer !== undefined,
     });
-    this.runners.set(folderId, runner);
-    await runner.forgetFormerMembers();
+    this.runners.set(record.folderId, runner);
     void runner.scan();
+    return runner;
   }
 
   private announce(): void {
@@ -264,7 +286,9 @@ export class SyncEngine {
     for (const runner of this.runners.values()) runner.poke(0, true);
   }
 
-  private sessionClosed(): void {
+  private sessionClosed(session: PeerSession): void {
+    const drained = session.drained().finally(() => this.endingSessions.delete(drained));
+    this.endingSessions.add(drained);
     if (![...this.sessions.values()].some((s) => !s.closed)) this.resumeRequests();
     this.changed();
   }

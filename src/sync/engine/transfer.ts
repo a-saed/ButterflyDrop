@@ -103,7 +103,8 @@ export class Downloader {
 
   want(folderId: string, chunks: ChunkRef[]): void {
     if (this.closed) return;
-    this.storageFailed = false;
+    // Wanting nothing is no reason to go on with the other folders' chunks.
+    if (chunks.length) this.storageFailed = false;
     this.dropExpiredFailures();
     const failed = this.failed.get(folderId);
     const wishes = new Map<Hash, ChunkRef>();

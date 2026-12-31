@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { randomB64url } from "../core/encoding";
+import { createFakeChannelPair } from "../testing/fakeChannelPair";
 import { makeRig, requestedBy, setupRigs, type Rig } from "../testing/engineRig";
 import type { FolderStatus } from "./engine";
 import type { EngineFrame } from "./protocol";
-import type { Entry } from "./types";
+import type { Entry, Member } from "./types";
 
 setupRigs();
 // Megabytes of real hashing and a real IndexedDB implementation, on machines of any speed.
@@ -471,7 +472,9 @@ describe("trouble with files", () => {
     const rig = await makeRig(2);
     const F = await rig.run(rig.devices[0].engine.createFolder("Good"));
     const G = await rig.run(rig.devices[0].engine.createFolder("Bad"));
-    rig.devices[1].failOpen = (id) => (id === G ? new Error("no access") : null);
+    rig.devices[1].beforeOpen = async (id) => {
+      if (id === G) throw new Error("no access");
+    };
     await rig.share(F, 1);
     await rig.share(G, 1);
     rig.devices[0].store(F).userWrite("f.txt", "f");
@@ -483,7 +486,7 @@ describe("trouble with files", () => {
     expect(status(rig, 1, G)).toMatchObject({ state: "attention", attention: "store" });
     expect(errors).toHaveBeenCalled();
 
-    rig.devices[1].failOpen = undefined;
+    rig.devices[1].beforeOpen = undefined;
     if (retry === "a scan") await rig.run(rig.devices[1].engine.scan(G));
     else rig.connect(0, 1);
     await rig.settle();
@@ -753,5 +756,312 @@ describe("folders", () => {
     expect(engine.onChunk("x", 1, new Uint8Array(1))).toBe(false);
     await expect(engine.scan("nope")).rejects.toThrow("unknown folder");
     await expect(engine.createFolder("  ")).rejects.toThrow("name");
+  });
+});
+
+/** Adds or removes device j in device i's copy of the folder. */
+async function setMember(rig: Rig, i: number, F: string, j: number, active: boolean): Promise<void> {
+  const { db, engine } = rig.devices[i];
+  const edit = (m: Member): Member =>
+    m.deviceId === rig.devices[j].id ? { ...m, removedAt: active ? undefined : Date.now() } : m;
+  await rig.run(db.updateFolder(F, (f) => ({ ...f!, members: f!.members.map(edit) })));
+  await rig.run(engine.reloadFolders());
+}
+
+/** Holds up every call of `target[key]` until `open` is called. */
+function gate<T extends object, K extends keyof T>(target: T, key: K) {
+  const real = (target[key] as (...a: unknown[]) => Promise<unknown>).bind(target);
+  let open = () => {};
+  const opened = new Promise<void>((resolve) => (open = resolve));
+  const calls: unknown[][] = [];
+  target[key] = (async (...args: unknown[]) => {
+    calls.push(args);
+    await opened;
+    return real(...args);
+  }) as T[K];
+  return { open: () => open(), calls };
+}
+
+describe("review findings", () => {
+  it("a folder is not up to date while a file offered by an absent peer is missing", async () => {
+    const { rig, F, stores } = await sharedFolder(3, { bytesPerMs: 2000, latencyMs: 5 });
+    rig.connect(1, 2);
+    await rig.settle();
+    stores[0].userWrite("big.bin", noise(12 * MiB, 30));
+    rig.connect(0, 1);
+    await rig.until(() => rig.bytesSent(0, 1) > 3 * MiB);
+    rig.disconnect(0, 1);
+    await rig.settle();
+    expect(status(rig, 1, F)).toMatchObject({ state: "syncing", filesRemaining: 1 });
+    rig.disconnect(1, 2);
+    await rig.settle();
+    expect(status(rig, 1, F).state).toBe("offline");
+    rig.connect(0, 1);
+    rig.connect(1, 2);
+    await rig.settle();
+    rig.expectConverged(F);
+    allUpToDate(rig, F);
+  });
+
+  /** Two synced devices; the frame queue of device 0 is stuck in a database call. */
+  async function stuckQueue() {
+    const s = await syncedFolder(2, { "a.txt": "a" });
+    const acks = gate(s.rig.devices[0].db, "setAck");
+    s.stores[0].userWrite("b.txt", "b");
+    await s.scan(0);
+    await s.rig.until(() => acks.calls.length > 0);
+    return { ...s, acks };
+  }
+
+  it("a removed member gets no more of the index, even while its frame queue is busy", async () => {
+    const { rig, F, stores, scan, acks } = await stuckQueue();
+    await setMember(rig, 0, F, 1, false);
+    stores[0].userWrite("secret.txt", "secret");
+    await scan(0);
+    await rig.elapse(500);
+    acks.open();
+    await rig.settle();
+    expect(JSON.stringify(rig.frames)).not.toContain("secret.txt");
+  });
+
+  it("a member removed and added again at once syncs both ways", async () => {
+    const { rig, F, stores, scan, acks } = await stuckQueue();
+    await setMember(rig, 0, F, 1, false);
+    await setMember(rig, 0, F, 1, true);
+    acks.open();
+    await rig.settle();
+    stores[0].userWrite("from-0.txt", "0");
+    stores[1].userWrite("from-1.txt", "1");
+    await Promise.all([scan(0), scan(1)]);
+    await rig.settle();
+    rig.expectConverged(F);
+    expect(stores[0].files().size).toBe(4);
+    allUpToDate(rig, F);
+  });
+
+  it("a member removed and added again while its cursor is being read syncs both ways", async () => {
+    const { rig, F, stores, scan } = await syncedFolder(2, { "a.txt": "a" });
+    const { db } = rig.devices[0];
+    const real = db.getCursor;
+    let finish = () => {};
+    const waiting = new Promise<void>((resolve) => (finish = resolve));
+    let read = false;
+    db.getCursor = async (...args) => {
+      const cursor = await real(...args);
+      read = true;
+      await waiting;
+      return cursor;
+    };
+    rig.connect(0, 1);
+    await rig.until(() => read);
+    await setMember(rig, 0, F, 1, false);
+    await setMember(rig, 0, F, 1, true);
+    finish();
+    await rig.settle();
+    stores[0].userWrite("from-0.txt", "0");
+    stores[1].userWrite("from-1.txt", "1");
+    await Promise.all([scan(0), scan(1)]);
+    await rig.settle();
+    rig.expectConverged(F);
+    allUpToDate(rig, F);
+  });
+
+  it("nothing more is asked of a removed member, and another takes over", async () => {
+    const { rig, F, stores } = await syncedFolder(3, { "a.txt": "a" }, { bytesPerMs: 2000, latencyMs: 5 });
+    rig.disconnect(1, 2);
+    await rig.settle();
+    stores[0].userWrite("big.bin", noise(20 * MiB, 31));
+    await rig.run(rig.devices[0].engine.scan(F));
+    await rig.settle();
+    rig.connect(0, 2);
+    rig.connect(1, 2);
+    await rig.until(() => rig.bytesSent(0, 2) > 2 * MiB && rig.bytesSent(1, 2) > 2 * MiB);
+    await setMember(rig, 2, F, 0, false);
+    const at = rig.frames.length;
+    const sent = rig.bytesSent(0, 2);
+    await rig.settle();
+    expect(rig.frames.slice(at).filter((f) => f.from === 2 && f.to === 0 && f.frame.t === "CHUNK_REQ")).toEqual([]);
+    expect(rig.bytesSent(0, 2) - sent).toBeLessThan(8.5 * MiB);
+    rig.expectConverged(F);
+  });
+
+  it("an empty index batch that comes at the end of an apply is acknowledged", async () => {
+    const rig = await makeRig(2);
+    const F = await rig.run(rig.devices[0].engine.createFolder("Photos"));
+    const [a, b] = rig.devices;
+    const real = b.db.listPending;
+    let target = 0;
+    b.db.listPending = async (id) => {
+      const rows = await real(id);
+      if (!target && b.store(F).files().has("a.txt")) {
+        // The rows were read after the last one was applied.
+        const { epoch, headSeq } = (await a.db.getFolder(F))!;
+        target = headSeq + 1;
+        rig.inject(0, 1, { t: "INDEX", folderId: F, epoch, fromSeq: target, toSeq: target, headSeq: target, entries: [] });
+        while ((await b.db.getCursor(F, a.id)).receivedUpTo < target) await new Promise((r) => setImmediate(r));
+        for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+      }
+      return rows;
+    };
+    await rig.share(F, 1);
+    a.store(F).userWrite("a.txt", "a");
+    rig.connect(0, 1);
+    await rig.settle();
+    expect(target).toBeGreaterThan(0);
+    expect(framesOf(rig, 1, "SYNCED").at(-1)).toMatchObject({ withSeq: target });
+    expect(status(rig, 1, F).state).toBe("up-to-date");
+  });
+
+  it("files that a scan could not read are listed, and don't change the state", async () => {
+    const { rig, F, stores, scan } = await syncedFolder(2, { "a.txt": "a" });
+    expect(status(rig, 0, F).skipped).toEqual([]);
+    stores[0].userWrite("locked.txt", "x");
+    stores[0].failOn.read = (path) => (path === "locked.txt" ? new Error("locked") : null);
+    await scan(0);
+    await rig.settle();
+    expect(status(rig, 0, F)).toMatchObject({ state: "up-to-date", skipped: ["locked.txt"] });
+    stores[0].failOn = {};
+    await scan(0);
+    await rig.settle();
+    expect(status(rig, 0, F).skipped).toEqual([]);
+    rig.expectConverged(F);
+  });
+
+  it("stop waits for a frame that a replaced session is still saving", async () => {
+    const { rig, stores, scan } = await syncedFolder(2, { "a.txt": "a" });
+    const { db, engine } = rig.devices[1];
+    const receives = gate(db, "receive");
+    stores[0].userWrite("b.txt", "b");
+    await scan(0);
+    await rig.until(() => receives.calls.length > 0);
+    const [channel] = createFakeChannelPair();
+    await rig.elapse(5);
+    engine.peerUp({ peerId: rig.devices[0].id, channel, send: () => {} });
+    await rig.elapse(50);
+    let stopped = false;
+    const stop = engine.stop().then(() => (stopped = true));
+    await rig.elapse(200);
+    expect(stopped).toBe(false);
+    receives.open();
+    await rig.run(stop);
+  });
+
+  it("a store that never opens holds up neither other folders nor stop", async () => {
+    const rig = await makeRig(2);
+    const [a, b] = rig.devices;
+    const F = await rig.run(a.engine.createFolder("Hangs"));
+    b.beforeOpen = (id) => (id === F ? new Promise(() => {}) : Promise.resolve());
+    await rig.share(F, 1);
+    await rig.elapse(100);
+    await rig.run(b.db.updateFolder(F, (f) => ({ ...f!, status: "left" })));
+    await rig.run(b.engine.reloadFolders());
+    const G = await rig.run(b.engine.createFolder("Works"));
+    await rig.run(b.engine.scan(G));
+    await rig.run(b.db.updateFolder(F, (f) => ({ ...f!, status: "active" })));
+    await rig.run(b.engine.reloadFolders());
+    await rig.elapse(100);
+    await rig.run(b.engine.stop());
+  });
+
+  it("a long write in a folder that was left holds up no other; rejoining waits for it", async () => {
+    const { rig, F, stores } = await syncedFolder(2, { "a.txt": "a" });
+    const b = rig.devices[1];
+    const writes = gate(stores[1], "write");
+    stores[0].userWrite("b.txt", "b");
+    await rig.run(rig.devices[0].engine.scan(F));
+    await rig.until(() => writes.calls.length > 0);
+    const opened: string[] = [];
+    b.beforeOpen = async (id) => void opened.push(id);
+    for (const state of ["left", "active"] as const) {
+      await rig.run(b.db.updateFolder(F, (f) => ({ ...f!, status: state })));
+      await rig.run(b.engine.reloadFolders());
+    }
+    const G = await rig.run(b.engine.createFolder("Other"));
+    await rig.run(b.engine.scan(G));
+    expect(stores[1].files().has("b.txt")).toBe(false);
+    expect(opened).toEqual([G]);
+    writes.open();
+    await rig.settle();
+    expect(opened).toEqual([G, F]);
+    rig.expectConverged(F);
+    allUpToDate(rig, F);
+  });
+
+  /** `sharedFolder(2, o)`, counting the applies of device 1: each lists the pending rows twice. */
+  async function countingApplies(o?: Parameters<typeof makeRig>[1]) {
+    const rig = await makeRig(2, o);
+    const F = await rig.run(rig.devices[0].engine.createFolder("Photos"));
+    const { db } = rig.devices[1];
+    const listPending = vi.spyOn(db, "listPending");
+    await rig.share(F, 1);
+    return { rig, F, stores: rig.devices.map((d) => d.store(F)), applies: () => listPending.mock.calls.length / 2 };
+  }
+
+  it("a retry that falls due while saving is paused waits for its next turn", async () => {
+    const { rig, F, stores, applies } = await countingApplies();
+    stores[0].userWrite("a.txt", "a");
+    const read = stores[0].readRange.bind(stores[0]);
+    vi.spyOn(stores[0], "readRange").mockImplementation(async (path, ...rest) => {
+      if (path === "a.txt") throw new Error("busy");
+      return read(path, ...rest);
+    });
+    rig.connect(0, 1);
+    await rig.settle();
+    await rig.elapse(30_000);
+    vi.spyOn(rig.devices[1].cache, "put").mockRejectedValue(new DOMException("full", "QuotaExceededError"));
+    stores[0].userWrite("b.txt", "b");
+    await rig.run(rig.devices[0].engine.scan(F));
+    await rig.settle();
+    expect(status(rig, 1, F).attention).toBe("store");
+    const before = applies();
+    await rig.elapse(55_000);
+    expect(applies() - before).toBeLessThan(4);
+  });
+
+  it("slowly arriving files don't cause an apply each", async () => {
+    const { rig, F, stores, applies } = await countingApplies({ bytesPerMs: 50 });
+    for (let i = 0; i < 60; i++) stores[0].userWrite(`f${i}.bin`, noise(10_000, 40 + i));
+    rig.connect(0, 1);
+    await rig.settle();
+    rig.expectConverged(F);
+    expect(applies()).toBeLessThan(25);
+  });
+
+  it("a new link ends the old session, though its channel is still open", async () => {
+    const errors = quietErrors();
+    const { rig, F, stores } = await sharedFolder(2);
+    stores[0].userWrite("a.bin", noise(MiB, 32));
+    vi.spyOn(stores[0], "readRange").mockReturnValue(new Promise(() => {}));
+    rig.connect(0, 1);
+    await rig.until(() => requestedBy(rig, 1).length > 0);
+    const old = rig.link(0, 1)!;
+    const [channel] = createFakeChannelPair();
+    await rig.elapse(5);
+    rig.devices[1].engine.peerUp({ peerId: rig.devices[0].id, channel, send: () => {} });
+    await rig.elapse(65_000);
+    // The old session would have found its peer stuck.
+    expect(old[1].readyState).toBe("open");
+    expect(errors).not.toHaveBeenCalled();
+    expect(status(rig, 1, F).peers[0].state).toBe("disconnected");
+  });
+
+  it("stop in the middle of a transfer ends all work, and a new start resumes", async () => {
+    const { rig, F, stores } = await sharedFolder(2, { bytesPerMs: 2000, latencyMs: 5 });
+    stores[0].userWrite("big.bin", noise(12 * MiB, 33));
+    rig.connect(0, 1);
+    await rig.until(() => rig.bytesSent(0, 1) > 4 * MiB);
+    const { engine, db } = rig.devices[1];
+    await rig.run(engine.stop());
+    expect(rig.link(0, 1)).toBeDefined();
+    const sent = rig.bytesSent(1, 0);
+    const pending = await rig.run(db.listPending(F));
+    await rig.elapse(3000);
+    expect(rig.bytesSent(1, 0)).toBe(sent);
+    expect(await rig.run(db.listPending(F))).toEqual(pending);
+    expect(engine.pendingWork()).toEqual([]);
+    await rig.devices[1].restart();
+    rig.connect(0, 1);
+    await rig.settle();
+    rig.expectConverged(F);
   });
 });
