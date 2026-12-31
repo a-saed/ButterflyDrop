@@ -64,6 +64,12 @@ export interface FolderRecord {
   status: "offered" | "active" | "left";
   /** The store looked wiped, so the folder is paused until the user confirms or the files are back. Never sent to peers. */
   emptied?: boolean;
+  /**
+   * We have left since the index was made, so it must be deleted before the folder is used again: a file missing
+   * from it is no delete. Never sent to peers.
+   */
+  stale?: boolean;
+  /** Who sent the offer; only while the status is "offered". */
   offeredBy?: DeviceId;
 }
 

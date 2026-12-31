@@ -5,6 +5,7 @@ import { Lane } from "./lane";
 import { isActiveMember } from "./membership";
 import type { EngineFrame } from "./protocol";
 import { PeerSession, type SessionHost } from "./session";
+import { deviceName, folderName, Sharing, type Invitee } from "./sharing";
 import type { ChunkCache, LocalStore } from "./store";
 import type { PeerLink } from "./transfer";
 import type { DeviceId, FolderRecord, Hash } from "./types";
@@ -14,7 +15,6 @@ export type { FolderStatus } from "./folderRunner";
 const SNAPSHOT_MS = 250;
 /** After a chunk could not be saved, for example on a full disk. */
 const STORAGE_PAUSE_MS = 60_000;
-const MAX_NAME = 100;
 
 const FRAME_TYPES: Record<EngineFrame["t"], true> = {
   HELLO: true,
@@ -29,6 +29,12 @@ const FRAME_TYPES: Record<EngineFrame["t"], true> = {
   CANCEL: true,
   SYNCED: true,
 };
+
+export interface FolderOffer {
+  folderId: string;
+  name: string;
+  from: DeviceId;
+}
 
 export interface EngineOptions {
   me: DeviceId;
@@ -50,6 +56,7 @@ export class SyncEngine {
   /** Each peer's latest link; an ended session stays, so that its late frames are recognised. */
   private readonly sessions = new Map<DeviceId, PeerSession>();
   private readonly reloads = new Lane();
+  private readonly sharing: Sharing;
   /** What replaced and ended sessions and folders are still finishing. */
   private readonly endingSessions = new Set<Promise<void>>();
   private readonly endingRunners = new Map<string, Promise<void>>();
@@ -58,6 +65,8 @@ export class SyncEngine {
   private storageTimer: ReturnType<typeof setTimeout> | undefined;
   private snapshot: FolderStatus[] = [];
   private snapshotJson = "[]";
+  private offers: FolderOffer[] = [];
+  private offersChanged = false;
   private snapshotAt = -Infinity;
   private snapshotTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly listeners = new Set<() => void>();
@@ -66,12 +75,21 @@ export class SyncEngine {
     this.o = o;
     this.now = o.now ?? Date.now;
     this.settle = o.settle ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.sharing = new Sharing({
+      me: o.me,
+      now: this.now,
+      db: o.db,
+      isRunning: () => this.state === "running",
+      reload: () => this.reloadFolders(),
+      sessions: this.sessions,
+    });
   }
 
   async start(): Promise<void> {
     if (this.state !== "new") return;
     this.state = "running";
     await this.reloadFolders();
+    for (const session of this.sessions.values()) this.greet(session);
     this.publish();
   }
 
@@ -85,6 +103,7 @@ export class SyncEngine {
       ...this.endingRunners.values(),
       ...[...this.runners.values()].map((r) => r.stop()),
       this.reloads.run(async () => {}),
+      this.sharing.drained(),
     ]);
     clearTimeout(this.storageTimer);
     this.storageTimer = undefined;
@@ -108,12 +127,14 @@ export class SyncEngine {
       },
       runners: this.runners,
       chunkSaved: (hash, received) => this.chunkSaved(hash, received),
+      sharingFrame: (peerId, f) => this.sharing.receive(peerId, f),
       sessionClosed: (session) => this.sessionClosed(session),
     };
     const session = new PeerSession(link, host, previous);
     this.sessions.set(link.peerId, session);
     if (this.state !== "running") return;
     session.announce();
+    this.greet(session);
     for (const runner of this.runners.values()) if (runner.storeFailed) void runner.scan();
   }
 
@@ -139,11 +160,12 @@ export class SyncEngine {
   }
 
   async createFolder(name: string): Promise<string> {
-    const trimmed = name.trim();
-    if (!trimmed || trimmed.length > MAX_NAME) throw new Error(`a folder name has 1 to ${MAX_NAME} characters`);
+    const trimmed = folderName(name);
     const folderId = randomB64url(16);
     const { me } = this.o;
     const at = this.now();
+    const self = this.o.self();
+    const us = { deviceId: me, name: deviceName(self.name), publicKey: self.publicKey };
     await this.o.db.updateFolder(folderId, () => ({
       folderId,
       name: trimmed,
@@ -151,9 +173,7 @@ export class SyncEngine {
       nameUpdatedBy: me,
       createdBy: me,
       createdAt: at,
-      members: [
-        { deviceId: me, ...this.o.self(), addedBy: me, addedAt: at, acceptedAt: at, updatedAt: at, updatedBy: me },
-      ],
+      members: [{ ...us, addedBy: me, addedAt: at, acceptedAt: at, updatedAt: at, updatedBy: me }],
       epoch: randomB64url(16),
       headSeq: 0,
       lastStamp: 0,
@@ -162,6 +182,39 @@ export class SyncEngine {
     }));
     await this.reloadFolders();
     return folderId;
+  }
+
+  /** Invites a device. The offer reaches it from any member it is connected to. */
+  offerFolder(folderId: string, to: Invitee): Promise<void> {
+    return this.sharing.offer(folderId, to);
+  }
+
+  /** The folders that others want to share with us. Stays the same array until it changes; see `subscribe`. */
+  listOffers(): FolderOffer[] {
+    return this.offers;
+  }
+
+  /** Files that are in the folder's store already are merged with the others'. */
+  acceptFolder(folderId: string): Promise<void> {
+    return this.sharing.accept(folderId);
+  }
+
+  declineFolder(folderId: string): Promise<void> {
+    return this.sharing.decline(folderId);
+  }
+
+  renameFolder(folderId: string, name: string): Promise<void> {
+    return this.sharing.rename(folderId, name);
+  }
+
+  /** The device keeps the files it has, but gets nothing more. Also withdraws an offer. */
+  removeMember(folderId: string, deviceId: DeviceId): Promise<void> {
+    return this.sharing.remove(folderId, deviceId);
+  }
+
+  /** The files stay here. */
+  leaveFolder(folderId: string): Promise<void> {
+    return this.sharing.leave(folderId);
   }
 
   /** Looks for changes in the folder. If that fails, the folder's status says so. */
@@ -187,14 +240,26 @@ export class SyncEngine {
       // First, without waiting for anything: who may no longer get what.
       for (const [folderId, runner] of [...this.runners]) {
         const record = records.get(folderId);
-        const active = record?.status === "active" && isActiveMember(record, this.o.me);
-        if (active && record.epoch === runner.record.epoch) runner.setRecord(record);
+        if (record && this.isActive(record) && record.epoch === runner.record.epoch) runner.setRecord(record);
         else this.endRunner(runner);
       }
+      this.setOffers([...records.values()]);
       try {
-        for (const [folderId, record] of records) {
-          if (record.status !== "active" || !isActiveMember(record, this.o.me)) continue;
+        for (const [folderId, listed] of records) {
           if (this.endingRunners.has(folderId)) continue;
+          let record: FolderRecord | null = listed;
+          if (listed.stale || (listed.status !== "active" && listed.headSeq > 0)) {
+            try {
+              await this.o.db.deleteFolderData(folderId);
+            } catch (error) {
+              // The other folders go on; the next reload tries this one again.
+              console.error(`[sync] deleting the old index of folder ${folderId} failed`, error);
+              continue;
+            }
+            record = await this.o.db.getFolder(folderId);
+            if (this.state !== "running") return;
+          }
+          if (!record || !this.isActive(record)) continue;
           await (this.runners.get(folderId) ?? this.addRunner(record)).forgetFormerMembers();
           if (this.state !== "running") return;
         }
@@ -205,11 +270,31 @@ export class SyncEngine {
     });
   }
 
+  private isActive(record: FolderRecord): boolean {
+    return record.status === "active" && isActiveMember(record, this.o.me);
+  }
+
+  private setOffers(records: FolderRecord[]): void {
+    const offers = records
+      .filter((r) => r.status === "offered")
+      .map(({ folderId, name, offeredBy }) => ({ folderId, name, from: offeredBy ?? "" }));
+    if (JSON.stringify(offers) === JSON.stringify(this.offers)) return;
+    this.offers = offers;
+    this.offersChanged = true;
+  }
+
+  private greet(session: PeerSession): void {
+    this.sharing.greet(session).catch((error: unknown) => {
+      if (this.state === "running") console.error("[sync] telling a peer about the folders failed", error);
+    });
+  }
+
   /** Stays the same object until something in it changes. */
   getSnapshot(): FolderStatus[] {
     return this.snapshot;
   }
 
+  /** Calls `fn` after a change of the snapshot or of the offers. */
   subscribe(fn: () => void): () => void {
     this.listeners.add(fn);
     return () => void this.listeners.delete(fn);
@@ -220,6 +305,7 @@ export class SyncEngine {
     const out = [...this.runners.values()].flatMap((r) => r.work());
     for (const [peerId, session] of this.sessions) out.push(...session.work().map((w) => `${peerId}: ${w}`));
     for (const folderId of this.endingRunners.keys()) out.push(`ending ${folderId}`);
+    if (this.sharing.busy) out.push("a change of who shares what");
     if (this.snapshotTimer !== undefined) out.push("a snapshot is due");
     return out;
   }
@@ -311,9 +397,10 @@ export class SyncEngine {
     // The rate falls without any event.
     if (next.some((f) => f.bytesPerSec > 0)) this.changed();
     const json = JSON.stringify(next);
-    if (json === this.snapshotJson) return;
-    this.snapshot = next;
+    if (json === this.snapshotJson && !this.offersChanged) return;
+    if (json !== this.snapshotJson) this.snapshot = next;
     this.snapshotJson = json;
+    this.offersChanged = false;
     for (const fn of [...this.listeners]) {
       try {
         fn();

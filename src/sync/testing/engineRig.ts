@@ -2,10 +2,10 @@ import "fake-indexeddb/auto";
 import { createHash } from "node:crypto";
 import { IDBFactory } from "fake-indexeddb";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { randomB64url } from "../core/encoding";
+import { randomB64url, toB64url } from "../core/encoding";
 import { SyncEngine } from "../engine/engine";
 import { openFolderDb, type FolderDb } from "../engine/folderDb";
-import { decodeControl, encodeControl, KIND_CHUNK, Reassembler } from "../engine/frames";
+import { decodeControl, decodeHeader, encodeControl, KIND_CHUNK, Reassembler } from "../engine/frames";
 import type { EngineFrame } from "../engine/protocol";
 import type { DeviceId, FolderRecord, Hash, Member } from "../engine/types";
 import { createFakeChannelPair, type FakeChannelPair, type FakeChannelPairOptions } from "./fakeChannelPair";
@@ -21,9 +21,12 @@ const SETTLE_LIMIT_MS = 5 * 60_000;
 
 export interface RigDevice {
   id: DeviceId;
+  publicKey: string;
   engine: SyncEngine;
   db: FolderDb;
   cache: MemoryChunkCache;
+  /** How far the engine's clock is ahead. */
+  clockAhead: number;
   /** Runs before a folder's store is opened: may reject, or take its time. */
   beforeOpen: ((folderId: string) => Promise<void>) | undefined;
   store(folderId: string): MemoryStore;
@@ -41,6 +44,8 @@ export interface Rig {
   devices: RigDevice[];
   /** Every control frame sent, in order. */
   frames: SentFrame[];
+  /** Called for every control frame, and for the first piece of every chunk, as it is sent. */
+  onSend: ((from: number, to: number, what: EngineFrame | "chunk") => void) | undefined;
   /** A link that is already up goes down only once the new one is. */
   connect(i: number, j: number, o?: FakeChannelPairOptions): void;
   disconnect(i: number, j: number): void;
@@ -62,6 +67,19 @@ export interface Rig {
 }
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+/**
+ * A key and the id that follows from it. The same in every run, and in the order of the devices ("A…", "B…"),
+ * as conflicts are decided by the ids.
+ */
+export function rigIdentity(index: number): { id: DeviceId; publicKey: string } {
+  const initial = String.fromCharCode(65 + index);
+  for (let nonce = 0; ; nonce++) {
+    const key = Buffer.from(`device ${index}, key ${nonce}`);
+    const id = createHash("sha256").update(key).digest("base64url").slice(0, 22);
+    if (id.startsWith(initial)) return { id, publicKey: toB64url(key) };
+  }
+}
 
 const rigs: { close(): Promise<void> }[] = [];
 const rejections: unknown[] = [];
@@ -140,12 +158,15 @@ export async function makeRig(n: number, o: FakeChannelPairOptions = {}): Promis
     const rawSend = channel.send.bind(channel);
     channel.send = (d) => {
       rawSend(d);
+      const { kind, pieceIndex } = decodeHeader(d);
+      if (kind === KIND_CHUNK && pieceIndex === 0) rig.onSend?.(from, to, "chunk");
       count(1);
       bytes.set(direction, (bytes.get(direction) ?? 0) + d.byteLength);
     };
     const send = (frame: EngineFrame) => {
       for (const piece of encodeControl(frame, CONTROL_STREAM)) channel.send(piece);
       frames.push({ from, to, frame });
+      rig.onSend?.(from, to, frame);
     };
 
     channel.addEventListener("open", () => engine.peerUp({ peerId, channel, send }));
@@ -180,30 +201,31 @@ export async function makeRig(n: number, o: FakeChannelPairOptions = {}): Promis
   }
 
   async function addDevice(index: number): Promise<void> {
-    // Valid on the wire, and the same in every run, as conflicts are decided by them.
-    const id = `device-${String.fromCharCode(65 + index)}`.padEnd(22, "-");
+    const { id, publicKey } = rigIdentity(index);
     const factory = new IDBFactory();
     const stores = new Map<string, MemoryStore>();
     const start = async (db: FolderDb) => {
       device.db = db;
       device.engine = new SyncEngine({
         me: id,
-        self: () => ({ name: `Device ${index}`, publicKey: `key-${index}` }),
+        self: () => ({ name: `Device ${index}`, publicKey }),
         db,
         cache: device.cache,
         openStore: async (folderId) => {
           await device.beforeOpen?.(folderId);
           return device.store(folderId);
         },
-        now,
+        now: () => now() + device.clockAhead,
       });
       await device.engine.start();
     };
     const device: RigDevice = {
       id,
+      publicKey,
       engine: undefined!,
       db: undefined!,
       cache: new MemoryChunkCache(),
+      clockAhead: 0,
       beforeOpen: undefined,
       store: (folderId) => {
         let store = stores.get(folderId);
@@ -232,7 +254,7 @@ export async function makeRig(n: number, o: FakeChannelPairOptions = {}): Promis
       .map((i): Member => ({
         deviceId: devices[i].id,
         name: `Device ${i}`,
-        publicKey: `key-${i}`,
+        publicKey: devices[i].publicKey,
         addedBy: record.createdBy,
         addedAt: at,
         acceptedAt: at,
@@ -314,11 +336,10 @@ export async function makeRig(n: number, o: FakeChannelPairOptions = {}): Promis
       }
     },
   });
-  for (let i = 0; i < n; i++) await addDevice(i);
-
-  return {
+  const rig: Rig = {
     devices,
     frames,
+    onSend: undefined,
     connect,
     disconnect,
     share,
@@ -336,6 +357,8 @@ export async function makeRig(n: number, o: FakeChannelPairOptions = {}): Promis
     inject: (i, j, frame) => void devices[j].engine.onFrame(devices[i].id, frame),
     link: (i, j) => links.get(linkKey(i, j)),
   };
+  for (let i = 0; i < n; i++) await addDevice(i);
+  return rig;
 }
 
 /** The chunks device `i` has asked anyone for, in order. */

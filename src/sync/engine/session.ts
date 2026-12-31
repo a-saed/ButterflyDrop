@@ -1,8 +1,11 @@
+import { fromB64url, toB64url } from "../core/encoding";
+import { deviceIdFromSpki } from "../core/identity";
 import { Exchange } from "./exchange";
 import type { FolderDb } from "./folderDb";
 import type { FolderRunner } from "./folderRunner";
 import { Lane } from "./lane";
-import { parseFrame, type EngineFrame } from "./protocol";
+import { findMember } from "./membership";
+import { parseFrame, type EngineFrame, type SharedFolder } from "./protocol";
 import type { ChunkCache } from "./store";
 import { Downloader, trySend, Uploader, type PeerLink } from "./transfer";
 import type { DeviceId, Entry } from "./types";
@@ -11,6 +14,10 @@ import type { DeviceId, Entry } from "./types";
 const MAX_AHEAD_MS = 24 * 60 * 60 * 1000;
 
 type Claim = { epoch: string; headSeq: number };
+export type SharingFrame = Extract<
+  EngineFrame,
+  { t: "FOLDER_OFFER" | "FOLDER_META" | "FOLDER_ACCEPT" | "FOLDER_DECLINE" }
+>;
 type IndexReq = Extract<EngineFrame, { t: "INDEX_REQ" }>;
 type Synced = Extract<EngineFrame, { t: "SYNCED" }>;
 /** Void once the runner or the peer's membership is another. */
@@ -24,8 +31,19 @@ export interface SessionHost {
   cache: ChunkCache;
   runners: ReadonlyMap<string, FolderRunner>;
   chunkSaved(hash: string, received: boolean): void;
+  /** The peer says something about who shares what. The keys in it belong to their members. */
+  sharingFrame(peerId: DeviceId, f: SharingFrame): Promise<void>;
   /** The session has ended, by itself or through `close`. Called once. */
   sessionClosed(session: PeerSession): void;
+}
+
+/** Whether `deviceId` is made from `publicKey`, written in the one way that every device writes it. */
+export async function isKeyOf(deviceId: DeviceId, publicKey: string): Promise<boolean> {
+  try {
+    return toB64url(fromB64url(publicKey)) === publicKey && (await deviceIdFromSpki(publicKey)) === deviceId;
+  } catch {
+    return false;
+  }
 }
 
 /** Everything that goes on over one channel to a peer. Once closed it stays closed: a new link is a new session. */
@@ -93,8 +111,12 @@ export class PeerSession {
     const folders = [...this.host.runners.values()]
       .filter((r) => r.sharesWith(this.link.peerId))
       .map(({ folderId, record }) => ({ folderId, epoch: record.epoch, headSeq: record.headSeq }));
-    trySend(this.link, () => this.link.send({ t: "HELLO", protocol: 2, folders }));
+    this.send({ t: "HELLO", protocol: 2, folders });
     this.enqueue(() => this.updateExchanges());
+  }
+
+  send(f: EngineFrame): void {
+    if (!this.closed) trySend(this.link, () => this.link.send(f));
   }
 
   onFrame(raw: { t: string } & Record<string, unknown>): void {
@@ -159,6 +181,12 @@ export class PeerSession {
       this.claims = new Map(f.folders.map(({ folderId, epoch, headSeq }) => [folderId, { epoch, headSeq }]));
       return this.updateExchanges();
     }
+    if (f.t === "FOLDER_OFFER" || f.t === "FOLDER_META") {
+      if (!(await this.hasRightKeys(f.folder))) return this.fail(`a key in its ${f.t} is not the member's`);
+      if (!this.closed) await this.host.sharingFrame(this.link.peerId, f);
+      return;
+    }
+    if (f.t === "FOLDER_ACCEPT" || f.t === "FOLDER_DECLINE") return this.host.sharingFrame(this.link.peerId, f);
     if (f.t !== "INDEX_REQ" && f.t !== "INDEX" && f.t !== "SYNCED") return;
     const x = this.exchanges.get(f.folderId);
     if (!x) {
@@ -176,13 +204,28 @@ export class PeerSession {
     }
     // About a journal, or a part of it, that we don't have.
     if (f.epoch !== record.epoch) return;
+    const seq = f.t === "INDEX_REQ" ? f.sinceSeq : f.withSeq;
+    if (seq > record.headSeq) {
+      // The index is sent from the database, so the peer may know of a commit before the runner does.
+      const stored = await this.host.db.getFolder(f.folderId);
+      if (x.closed || stored?.epoch !== f.epoch || seq > stored.headSeq) return;
+    }
     if (f.t === "INDEX_REQ") {
-      if (f.sinceSeq <= record.headSeq) x.serveAfter(f.sinceSeq);
-    } else if (f.withSeq <= record.headSeq) {
-      x.acked = Math.max(x.acked, f.withSeq);
+      x.serveAfter(seq);
+    } else {
+      x.acked = Math.max(x.acked, seq);
       x.runner.changed();
       await this.host.db.setAck(f.folderId, this.link.peerId, f.epoch, f.withSeq);
     }
+  }
+
+  private async hasRightKeys(folder: SharedFolder): Promise<boolean> {
+    const held = await this.host.db.getFolder(folder.folderId);
+    for (const { deviceId, publicKey } of folder.members) {
+      if (held && findMember(held, deviceId)?.publicKey === publicKey) continue;
+      if (!(await isKeyOf(deviceId, publicKey))) return false;
+    }
+    return true;
   }
 
   /**

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { isActiveMember, mergeFolder } from "./membership";
+import { hear, isActiveMember, mergeFolder, type Hearing } from "./membership";
+import { MAX_TIME } from "./protocol";
 import type { SharedFolder } from "./protocol";
 import type { Member } from "./types";
 
@@ -115,5 +116,82 @@ describe("isActiveMember", () => {
       members: [member(A, { acceptedAt: 0 }), member(B), member(C, { acceptedAt: 1, removedAt: 2 })],
     });
     expect([A, B, C, D].map((d) => isActiveMember(f, d))).toEqual([true, false, false, false]);
+  });
+});
+
+describe("hear", () => {
+  // We are A; B is active, C is invited, D was removed.
+  const mine = base({
+    members: [
+      member(A, { acceptedAt: 1 }),
+      member(B, { acceptedAt: 1 }),
+      member(C, { updatedAt: 5 }),
+      member(D, { acceptedAt: 1, removedAt: 5, updatedAt: 5 }),
+    ],
+  });
+  const E = id("e");
+  const says = (from: string, ...said: Member[]) => (over: Partial<Hearing> = {}) =>
+    hear(mine, base({ name: "New", nameUpdatedAt: 9, members: said }), { me: A, now: 100, from, offer: false, ...over });
+  const of = (f: SharedFolder, who: string) => f.members.find((m) => m.deviceId === who);
+  const accepted = (who: string, over: Partial<Member> = {}) => member(who, { acceptedAt: 9, updatedAt: 9, ...over });
+
+  it("an active member may say anything about others", () => {
+    const next = says(B, accepted(C), accepted(D, { addedAt: 8 }), member(E))();
+    expect(next.name).toBe("New");
+    expect(of(next, C)).toEqual(accepted(C));
+    expect(of(next, D)).toEqual(accepted(D, { addedAt: 8 }));
+    expect(of(next, E)).toEqual(member(E));
+  });
+
+  it("strangers and removed members change nothing", () => {
+    for (const from of [E, D]) {
+      const said = [accepted(D, { addedAt: 8 }), accepted(E), accepted(C), member(B, { removedAt: 9, updatedAt: 9 })];
+      for (const offer of [false, true]) expect(says(from, ...said)({ offer })).toEqual(mergeFolder(mine, mine));
+    }
+  });
+
+  it("an invited device answers for itself only", () => {
+    const next = says(C, accepted(C, { name: "x", updatedBy: C }), accepted(D, { addedAt: 8 }), member(E))();
+    expect(next).toEqual({
+      ...mine,
+      members: mine.members.map((m) => (m.deviceId === C ? { ...m, acceptedAt: 9, updatedAt: 9, updatedBy: C } : m)),
+    });
+    expect(of(says(C, member(C, { removedAt: 9, updatedAt: 9 }))(), C)).toHaveProperty("removedAt");
+  });
+
+  it("we alone say whether we are in, and say it again if we are contradicted", () => {
+    const invitedAgain = member(A, { addedAt: 9, updatedAt: 200, updatedBy: B });
+    expect(of(says(B, invitedAgain)(), A)).toEqual({ ...invitedAgain, acceptedAt: 1, updatedAt: 201, updatedBy: A });
+    expect(of(says(B, member(A, { removedAt: 9, updatedAt: 9 }))(), A)).toHaveProperty("removedAt");
+    for (const from of [C, D, E]) {
+      expect(of(says(from, member(A, { removedAt: 9, updatedAt: 9 }))(), A)).toEqual(mine.members[0]);
+    }
+    const left = { ...mine, members: mine.members.map((m) => (m.deviceId === A ? { ...m, removedAt: 5, updatedAt: 5 } : m)) };
+    const heard = (said: Member) => of(hear(left, base({ members: [said] }), { me: A, now: 100, from: B, offer: false }), A);
+    expect(heard(accepted(A))).toMatchObject({ removedAt: 5, updatedAt: 100, updatedBy: A });
+    expect(heard(member(A, { updatedAt: 9 }))).toEqual(member(A, { updatedAt: 9 }));
+  });
+
+  it("an acceptance never undoes the removal of the same invitation", () => {
+    for (const from of [B, D]) {
+      const next = says(from, accepted(D, { updatedAt: 300 }))();
+      expect(of(next, D)).toMatchObject({ removedAt: 5, updatedAt: 301, updatedBy: A });
+    }
+  });
+
+  it("an offer from an unknown device adds and removes members, but brings nobody back", () => {
+    const invited = { ...mine, members: mine.members.map((m) => (m.deviceId === A ? member(A) : m)) };
+    const said = [member(A, { updatedAt: 9 }), member(B, { removedAt: 9, updatedAt: 9 }), accepted(D, { addedAt: 8 }), accepted(E)];
+    const next = hear(invited, base({ members: said }), { me: A, now: 100, from: E, offer: true });
+    expect([A, B, C, D, E].map((x) => isActiveMember(next, x))).toEqual([false, false, false, false, true]);
+    expect(of(next, D)).toHaveProperty("removedAt");
+  });
+
+  it("at the end of time a removal wins", () => {
+    const last = accepted(D, { updatedAt: MAX_TIME, updatedBy: "z".repeat(22) });
+    const removed = { ...last, removedAt: MAX_TIME, updatedBy: A };
+    for (const [x, y] of [[last, removed], [removed, last]]) {
+      expect(mergeFolder(base({ members: [x] }), base({ members: [y] })).members).toEqual([removed]);
+    }
   });
 });
