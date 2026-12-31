@@ -17,7 +17,9 @@ export interface SharingHost {
   now: () => number;
   db: FolderDb;
   isRunning(): boolean;
-  /** `SyncEngine.reloadFolders`: puts the written records into effect. */
+  /** Writes a record. Once it resolves, whoever that removes gets nothing more. */
+  write(folderId: string, fn: (f: FolderRecord | null) => FolderRecord): Promise<FolderRecord>;
+  /** `SyncEngine.reloadFolders`: starts what the written records allow, and cleans up. */
   reload(): Promise<void>;
   sessions: ReadonlyMap<DeviceId, PeerSession>;
 }
@@ -38,7 +40,7 @@ export function folderName(name: string): string {
 export const deviceName = (name: string) => name.trim().slice(0, MAX_NAME) || "Device";
 
 /**
- * Who is in which folder. Every change is first written to the folder's record, then put into effect, then told to
+ * Who is in which folder. Every change is first written to the folder's record and put into effect, then told to
  * the peers. If the device stops in between, `reload` and `greet` do the rest after the next start.
  */
 export class Sharing {
@@ -94,7 +96,7 @@ export class Sharing {
     await this.edit(folderId, (record) => {
       const held = findMember(record, deviceId);
       if (!held) throw new Error("the device is not a member of the folder");
-      return held.removedAt === undefined ? withMember(record, this.changed(held, "removedAt")) : null;
+      return held.removedAt === undefined ? withMember(record, this.changed(held, "removedAt")) : record;
     });
   }
 
@@ -127,7 +129,7 @@ export class Sharing {
       const { folder } = f;
       const us = findMember(folder, me);
       if (f.t === "FOLDER_OFFER" && !(us && isActiveMember(folder, from))) return;
-      const offer = f.t === "FOLDER_OFFER" && us!.removedAt === undefined;
+      const offer = isOffer(f, me);
 
       const record = await db.getFolder(folder.folderId);
       if (record) {
@@ -136,7 +138,10 @@ export class Sharing {
         else this.correct(from, folder, record);
       } else if (offer) {
         const waiting = (await db.listFolders()).filter((r) => r.status === "offered" && r.offeredBy === from);
-        if (waiting.length >= MAX_OFFERS) return;
+        if (waiting.length >= MAX_OFFERS) {
+          console.error(`[sync] ignoring an offer from ${from}: ${MAX_OFFERS} others wait for an answer`);
+          return;
+        }
         // Whatever it says, we have accepted nothing.
         await this.save(null, withMember(folder, { ...us!, acceptedAt: undefined }), { from, folder });
       }
@@ -151,7 +156,7 @@ export class Sharing {
     const { me, now } = this.host;
     const frame = this.frameFor(from, record);
     if (!frame) return;
-    const after = hear(theirs, frame.folder, { me: from, now: now(), from: me, offer: false });
+    const after = hear(theirs, frame.folder, { me: from, now: now(), from: me, offer: isOffer(frame, from) });
     if (!isSame(after, theirs)) this.host.sessions.get(from)?.send(frame);
   }
 
@@ -180,7 +185,7 @@ export class Sharing {
   ): Promise<void> {
     await this.run(async () => {
       const record = await this.record(folderId);
-      if (record.status === to) return;
+      if (record.status === to) return this.save(record, record);
       if (record.status !== from) {
         throw new Error(from === "offered" ? "there is no offer of the folder" : "this device is not a member of the folder");
       }
@@ -219,7 +224,10 @@ export class Sharing {
     }
   }
 
-  /** `heard`: the frame that has led to the change. */
+  /**
+   * `heard`: the frame that has led to the change. With `folder` the same as `before`, everything is done again:
+   * the last time, something after the write may have failed.
+   */
   private async save(
     before: FolderRecord | null,
     folder: SharedFolder,
@@ -228,7 +236,7 @@ export class Sharing {
     const next = tidy(folder);
     const { removedAt, acceptedAt } = findMember(next, this.host.me)!;
     const status = removedAt !== undefined ? "left" : acceptedAt !== undefined ? "active" : "offered";
-    const record = await this.host.db.updateFolder(next.folderId, (f) => {
+    const record = await this.host.write(next.folderId, (f) => {
       const written: FolderRecord = {
         ...(f ?? { epoch: randomB64url(16), headSeq: 0, lastStamp: 0, scannedSeq: 0 }),
         ...next,
@@ -240,8 +248,11 @@ export class Sharing {
       else if (heard && !(written.offeredBy && isActiveMember(next, written.offeredBy))) written.offeredBy = heard.from;
       return written;
     });
-    await this.host.reload();
-    this.tell(before, record, heard);
+    try {
+      await this.host.reload();
+    } finally {
+      this.tell(folder === before ? null : before, record, heard);
+    }
   }
 
   private tell(before: FolderRecord | null, record: FolderRecord, heard?: { from: DeviceId; folder: SharedFolder }): void {
@@ -277,6 +288,9 @@ export class Sharing {
     return { t: "FOLDER_META", folder: all ? tidy(record) : onlyAbout(record, me) };
   }
 }
+
+const isOffer = ({ t, folder }: FolderFrame, to: DeviceId) =>
+  t === "FOLDER_OFFER" && findMember(folder, to)?.removedAt === undefined;
 
 const withMember = <T extends SharedFolder>(f: T, m: Member): T => ({
   ...f,

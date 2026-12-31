@@ -32,6 +32,25 @@ export interface FolderStatus {
   peers: { deviceId: DeviceId; state: "disconnected" | "exchanging-index" | "transferring" | "up-to-date" }[];
 }
 
+/** Of a folder that has no runner because its last one still hangs or its old index can't be deleted. */
+export function notStartedStatus({ folderId, name, members }: FolderRecord, me: DeviceId): FolderStatus {
+  return {
+    folderId,
+    name,
+    state: "attention",
+    attention: "store",
+    filesRemaining: 0,
+    bytesRemaining: 0,
+    bytesPerSec: 0,
+    errors: [],
+    skipped: [],
+    conflicts: [],
+    peers: members
+      .filter((m) => m.deviceId !== me && m.acceptedAt !== undefined && m.removedAt === undefined)
+      .map(({ deviceId }) => ({ deviceId, state: "disconnected" })),
+  };
+}
+
 export interface RunnerHost {
   me: DeviceId;
   now: () => number;

@@ -46,21 +46,18 @@ it.each(SEEDS)("edits, drops and changes of the members in any order converge, a
   }
   for (const d of rig.devices) d.clockAhead = r(3) ? 0 : r(60_000);
 
-  // Per device: its folder record as last written, and as last put into effect.
+  // Per device: its folder record as last written, and as it was one event loop turn ago.
   const written: (FolderRecord | undefined)[] = [];
   const effective: (FolderRecord | undefined)[] = [];
-  rig.devices.forEach(({ db, engine }, i) => {
+  rig.devices.forEach(({ db }, i) => {
     const { updateFolder } = db;
     db.updateFolder = async (...args) => {
       const record = await updateFolder(...args);
-      if (args[0] === F) written[i] = record;
+      if (args[0] === F) {
+        written[i] = record;
+        setImmediate(() => (effective[i] = record));
+      }
       return record;
-    };
-    const reload = engine.reloadFolders.bind(engine);
-    engine.reloadFolders = async () => {
-      const record = written[i];
-      await reload();
-      effective[i] = record;
     };
   });
   const leaks: string[] = [];
@@ -79,6 +76,10 @@ it.each(SEEDS)("edits, drops and changes of the members in any order converge, a
     const { id, publicKey } = rig.devices[j];
     return { deviceId: id, name: `Device ${j}`, publicKey };
   };
+
+  /** The device may have been removed, or the offer withdrawn, just before. */
+  const attempt = (p: Promise<void>) =>
+    rig.run(p).catch((error: Error) => expect(error.message).toMatch(/not a member|no offer/));
 
   for (let step = 0; step < STEPS; step++) {
     const i = r(3);
@@ -99,13 +100,13 @@ it.each(SEEDS)("edits, drops and changes of the members in any order converge, a
     else if (op === 13) await rig.run<unknown>(r(2) ? engine.createFolder(`Other ${step}`) : engine.reloadFolders());
     else if ((await status(i)) === "active") {
       const j = (i + 1 + r(2)) % 3;
-      if (op < 12) await rig.run(engine.offerFolder(F, invitee(j)));
-      else if (!r(3)) await rig.run(engine.renameFolder(F, `Name ${step}`));
-      else if (r(2)) await rig.run(engine.leaveFolder(F));
-      else if (removals) await rig.run(engine.removeMember(F, rig.devices[j].id).catch(() => {}));
+      if (op < 12) await attempt(engine.offerFolder(F, invitee(j)));
+      else if (!r(3)) await attempt(engine.renameFolder(F, `Name ${step}`));
+      else if (r(2)) await attempt(engine.leaveFolder(F));
+      else if (removals) await attempt(engine.removeMember(F, rig.devices[j].id));
     }
     for (const { engine: e } of rig.devices) {
-      if (e.listOffers().length && !r(3)) await rig.run(r(4) ? e.acceptFolder(F) : e.declineFolder(F));
+      if (e.listOffers().length && !r(3)) await attempt(r(4) ? e.acceptFolder(F) : e.declineFolder(F));
     }
     if (r(2)) engine.scan(F).catch(() => {});
     if (r(3)) await rig.elapse(r(1500));
@@ -120,7 +121,7 @@ it.each(SEEDS)("edits, drops and changes of the members in any order converge, a
   const inside = [0, 1, 2].filter((i) => isIn(i, i));
   for (const i of inside) {
     for (let j = 0; j < 3; j++) {
-      // Two that removed each other, or whom only a removed one has invited, never agree: nobody is above them.
+      // Two that removed each other, or whom only a removed one has invited, agree only once they are invited again.
       if (!removals) expect(isIn(i, j), `${j} in ${i}`).toBe(inside.includes(j));
       if (!isIn(i, j) || !isIn(j, i)) continue;
       expect(records[i]!.members).toEqual(records[j]!.members);
@@ -130,19 +131,28 @@ it.each(SEEDS)("edits, drops and changes of the members in any order converge, a
   expect(leaks).toEqual([]);
   if (!inside.length) return;
 
-  const [host] = inside;
-  for (let j = 0; j < 3; j++) {
-    if (isIn(host, j) && isIn(j, host)) continue;
-    if (isIn(j, j)) await rig.run(rig.devices[j].engine.leaveFolder(F));
-    await rig.run(rig.devices[host].engine.offerFolder(F, invitee(j)));
+  const accepts = async (i: number, j: number) => {
+    const record = await rig.run(rig.devices[i].db.getFolder(F));
+    return record?.status === "active" && isActiveMember(record, rig.devices[j].id);
+  };
+  const invite = async (i: number, j: number) => {
+    await rig.run(rig.devices[i].engine.offerFolder(F, invitee(j)));
     await rig.settle();
-    // A device takes no offer from one that it knows as removed.
     if (rig.devices[j].engine.listOffers().length) await rig.run(rig.devices[j].engine.acceptFolder(F));
     await rig.settle();
+  };
+  const [host] = inside;
+  for (let j = 0; j < 3; j++) {
+    if (j === host || ((await accepts(host, j)) && (await accepts(j, host)))) continue;
+    if (r(2) && (await status(j)) === "active") await rig.run(rig.devices[j].engine.leaveFolder(F));
+    await invite(host, j);
+    // Both are active, but each may know the other as removed.
+    if ((await status(j)) === "active" && !(await accepts(j, host))) await invite(j, host);
   }
   jitter = false;
   const folder = (i: number) => rig.devices[i].engine.getSnapshot().find((f) => f.folderId === F)!;
   const members = [0, 1, 2].filter((i) => folder(i));
+  for (const i of members) for (const j of members) expect(await accepts(i, j), `${j} in ${i}`).toBe(true);
   for (const i of members) await rig.run(rig.devices[i].engine.scan(F));
   await rig.settle();
   for (const i of members) {

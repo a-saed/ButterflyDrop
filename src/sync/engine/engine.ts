@@ -1,6 +1,6 @@
 import { randomB64url } from "../core/encoding";
 import type { FolderDb } from "./folderDb";
-import { FolderRunner, type FolderStatus } from "./folderRunner";
+import { FolderRunner, notStartedStatus, type FolderStatus } from "./folderRunner";
 import { Lane } from "./lane";
 import { isActiveMember } from "./membership";
 import type { EngineFrame } from "./protocol";
@@ -57,6 +57,11 @@ export class SyncEngine {
   private readonly sessions = new Map<DeviceId, PeerSession>();
   private readonly reloads = new Lane();
   private readonly sharing: Sharing;
+  /** Active folders without a runner. `failed`: a reload could not start them. */
+  private readonly notStarted = new Map<string, { record: FolderRecord; failed: boolean }>();
+  private readonly offered = new Map<string, FolderRecord>();
+  /** `start` has read the folders. */
+  private started = false;
   /** What replaced and ended sessions and folders are still finishing. */
   private readonly endingSessions = new Set<Promise<void>>();
   private readonly endingRunners = new Map<string, Promise<void>>();
@@ -80,6 +85,7 @@ export class SyncEngine {
       now: this.now,
       db: o.db,
       isRunning: () => this.state === "running",
+      write: (folderId, fn) => this.writeFolder(folderId, fn),
       reload: () => this.reloadFolders(),
       sessions: this.sessions,
     });
@@ -88,9 +94,16 @@ export class SyncEngine {
   async start(): Promise<void> {
     if (this.state !== "new") return;
     this.state = "running";
-    await this.reloadFolders();
-    for (const session of this.sessions.values()) this.greet(session);
-    this.publish();
+    try {
+      await this.reloadFolders();
+    } finally {
+      this.started = true;
+      for (const session of this.sessions.values()) {
+        this.greet(session);
+        session.releaseHeld();
+      }
+      this.publish();
+    }
   }
 
   /** Resolves when nothing writes to the database or the stores any more. */
@@ -127,6 +140,7 @@ export class SyncEngine {
       },
       runners: this.runners,
       chunkSaved: (hash, received) => this.chunkSaved(hash, received),
+      hasStarted: () => this.started,
       sharingFrame: (peerId, f) => this.sharing.receive(peerId, f),
       sessionClosed: (session) => this.sessionClosed(session),
     };
@@ -136,6 +150,7 @@ export class SyncEngine {
     session.announce();
     this.greet(session);
     for (const runner of this.runners.values()) if (runner.storeFailed) void runner.scan();
+    if (this.notStarted.size) this.reloadLater();
   }
 
   /**
@@ -166,7 +181,7 @@ export class SyncEngine {
     const at = this.now();
     const self = this.o.self();
     const us = { deviceId: me, name: deviceName(self.name), publicKey: self.publicKey };
-    await this.o.db.updateFolder(folderId, () => ({
+    await this.writeFolder(folderId, () => ({
       folderId,
       name: trimmed,
       nameUpdatedAt: at,
@@ -219,6 +234,10 @@ export class SyncEngine {
 
   /** Looks for changes in the folder. If that fails, the folder's status says so. */
   async scan(folderId: string): Promise<void> {
+    if (this.notStarted.has(folderId)) {
+      await this.reloadFolders();
+      if (this.notStarted.has(folderId)) return;
+    }
     await this.runner(folderId).scan();
   }
 
@@ -235,16 +254,14 @@ export class SyncEngine {
   reloadFolders(): Promise<void> {
     return this.reloads.run(async () => {
       if (this.state !== "running") return;
-      const records = new Map((await this.o.db.listFolders()).map((r) => [r.folderId, r]));
-      if (this.state !== "running") return;
-      // First, without waiting for anything: who may no longer get what.
-      for (const [folderId, runner] of [...this.runners]) {
-        const record = records.get(folderId);
-        if (record && this.isActive(record) && record.epoch === runner.record.epoch) runner.setRecord(record);
-        else this.endRunner(runner);
-      }
-      this.setOffers([...records.values()]);
       try {
+        const records = new Map((await this.o.db.listFolders()).map((r) => [r.folderId, r]));
+        if (this.state !== "running") return;
+        // First, without waiting for anything: who may no longer get what.
+        for (const [folderId, runner] of [...this.runners]) if (!records.has(folderId)) this.endRunner(runner);
+        this.notStarted.clear();
+        this.offered.clear();
+        for (const record of records.values()) this.enact(record);
         for (const [folderId, listed] of records) {
           if (this.endingRunners.has(folderId)) continue;
           let record: FolderRecord | null = listed;
@@ -264,20 +281,48 @@ export class SyncEngine {
           if (this.state !== "running") return;
         }
       } finally {
+        for (const waiting of this.notStarted.values()) waiting.failed = true;
+        this.setOffers();
         this.announce();
         this.changed();
       }
     });
   }
 
+  /**
+   * Writes a folder's record and puts it into effect in one step, so that who was removed gets nothing more even if
+   * the folders can't be read afterwards. No reload can come in between with an older record.
+   */
+  private writeFolder(folderId: string, fn: (f: FolderRecord | null) => FolderRecord): Promise<FolderRecord> {
+    return this.reloads.run(async () => {
+      const record = await this.o.db.updateFolder(folderId, fn);
+      if (this.state === "running") this.enact(record);
+      return record;
+    });
+  }
+
+  /** What can be done about a record at once. Starting its runner is left to `reloadFolders`. */
+  private enact(record: FolderRecord): void {
+    const { folderId } = record;
+    const runner = this.runners.get(folderId);
+    const goesOn = this.isActive(record) && runner?.record.epoch === record.epoch;
+    if (goesOn) runner.setRecord(record);
+    else if (runner) this.endRunner(runner);
+
+    if (this.isActive(record) && !goesOn) this.notStarted.set(folderId, { record, failed: false });
+    else this.notStarted.delete(folderId);
+    if (record.status === "offered") this.offered.set(folderId, record);
+    else this.offered.delete(folderId);
+  }
+
   private isActive(record: FolderRecord): boolean {
     return record.status === "active" && isActiveMember(record, this.o.me);
   }
 
-  private setOffers(records: FolderRecord[]): void {
-    const offers = records
-      .filter((r) => r.status === "offered")
-      .map(({ folderId, name, offeredBy }) => ({ folderId, name, from: offeredBy ?? "" }));
+  private setOffers(): void {
+    const offers = [...this.offered.values()]
+      .map(({ folderId, name, offeredBy }) => ({ folderId, name, from: offeredBy ?? "" }))
+      .sort((a, b) => (a.folderId < b.folderId ? -1 : 1));
     if (JSON.stringify(offers) === JSON.stringify(this.offers)) return;
     this.offers = offers;
     this.offersChanged = true;
@@ -322,9 +367,13 @@ export class SyncEngine {
     this.runners.delete(folderId);
     const ended = runner.stop().then(() => {
       this.endingRunners.delete(folderId);
-      this.reloadFolders().catch((error: unknown) => console.error("[sync] reading the folders failed", error));
+      this.reloadLater();
     });
     this.endingRunners.set(folderId, ended);
+  }
+
+  private reloadLater(): void {
+    this.reloadFolders().catch((error: unknown) => console.error("[sync] reading the folders failed", error));
   }
 
   private addRunner(record: FolderRecord): FolderRunner {
@@ -342,6 +391,7 @@ export class SyncEngine {
       storagePaused: () => this.storageTimer !== undefined,
     });
     this.runners.set(record.folderId, runner);
+    this.notStarted.delete(record.folderId);
     void runner.scan();
     return runner;
   }
@@ -394,6 +444,7 @@ export class SyncEngine {
     this.snapshotTimer = undefined;
     this.snapshotAt = this.now();
     const next = [...this.runners.values()].map((r) => r.status());
+    for (const { record, failed } of this.notStarted.values()) if (failed) next.push(notStartedStatus(record, this.o.me));
     // The rate falls without any event.
     if (next.some((f) => f.bytesPerSec > 0)) this.changed();
     const json = JSON.stringify(next);

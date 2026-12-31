@@ -160,6 +160,7 @@ describe("offering and accepting", () => {
   });
 
   it("one peer can't fill the database with offers, and can't accept them for us", async () => {
+    const errors = quietErrors();
     const { rig, F } = await alone(2);
     await offer(rig, 0, F, 1);
     rig.connect(0, 1);
@@ -172,6 +173,7 @@ describe("offering and accepting", () => {
     }
     await rig.settle();
     expect(rig.devices[1].engine.listOffers()).toHaveLength(100);
+    expect(errors).toHaveBeenCalledTimes(21);
     expect(rig.devices[1].engine.getSnapshot()).toEqual([]);
   });
 
@@ -367,10 +369,12 @@ describe("leaving and removing", () => {
     s1.userWrite("both", "both 1");
     s0.userWrite("added-0", "0");
     s1.userWrite("added-1", "1");
+    s0.userDelete("deleted-0");
     s1.userDelete("deleted-1");
     await rig.run(rig.devices[0].engine.scan(F));
     await rig.settle();
     expect(names(rig, 1, F)).not.toContain("added-0");
+    expect(names(rig, 0, F)).not.toContain("deleted-0");
 
     await offer(rig, 0, F, 1);
     await rig.settle();
@@ -383,8 +387,9 @@ describe("leaving and removing", () => {
     const reference = probe.devices[0].store(F);
     for (const text of ["new 0", "new 1", "both 0", "both 1", "0", "1", "base"]) reference.userWrite(text, text);
     for (const [text, hash] of reference.files()) expect(hashes, text).toContain(hash);
-    // Leaving ends what a missing file means, so this is no delete.
-    expect(names(rig, 0, F)).toContain("deleted-1");
+    // Intended: whoever joins again starts without a history. What it lacks is no delete, and what it still has
+    // counts as new, so both files are back: rather a file too many than one lost.
+    expect(names(rig, 0, F)).toEqual(expect.arrayContaining(["deleted-0", "deleted-1"]));
     for (const i of [0, 1]) expect(status(rig, i, F)!.state).toBe("up-to-date");
   });
 
@@ -413,7 +418,7 @@ describe("leaving and removing", () => {
     expect(Date.now() - at).toBeLessThan(2000);
     expect(wiped).not.toHaveBeenCalled();
     await rig.elapse(300);
-    expect(status(rig, 1, F)).toBeUndefined();
+    expect(status(rig, 1, F)).toMatchObject({ name: "Photos", state: "attention", attention: "store" });
     release();
     await rig.settle();
     expect(wiped).toHaveBeenCalledTimes(1);
@@ -679,6 +684,28 @@ describe("who may say what", () => {
     expect(by(b.id)).toEqual({ ...by(b.id, before)!, acceptedAt: at, updatedAt: at });
   });
 
+  it("an invited device that offers us the folder can't remove us or anyone else by that", async () => {
+    for (const about of [{ acceptedAt: 1, removedAt: 1 }, { acceptedAt: undefined }]) {
+      const { rig, F } = await alone(3);
+      rig.connect(0, 1);
+      await offer(rig, 0, F, 1);
+      await offer(rig, 0, F, 2);
+      await rig.settle();
+      const before = (await record(rig, 0, F))!;
+      const at = Date.now() + DAY;
+      const [a, b] = rig.devices;
+      const members = before.members.map((m): Member => {
+        if (m.deviceId === a.id) return { ...m, ...about, addedAt: at, updatedAt: at };
+        return m.deviceId === b.id ? { ...m, acceptedAt: at, updatedAt: at } : { ...m, removedAt: at, updatedAt: at };
+      });
+      rig.inject(1, 0, JSON.parse(JSON.stringify({ t: "FOLDER_OFFER", folder: { ...toShared(before), members } })));
+      await rig.settle();
+      expect((await record(rig, 0, F))!.status).toBe("active");
+      expect(await memberIn(rig, 0, F, 0)).not.toHaveProperty("removedAt");
+      expect(await memberIn(rig, 0, F, 2)).not.toHaveProperty("removedAt");
+    }
+  });
+
   it("the short answers count for the sender's own record only", async () => {
     const { rig, F } = await alone(3);
     rig.connect(0, 1);
@@ -727,32 +754,36 @@ describe("who may say what", () => {
     expect((await memberIn(rig, 1, F, 1))!.updatedAt).toBeGreaterThan(Date.now() + DAY - 60_000);
   });
 
-  it("a removed member can't use an offer to get into a folder that others offer us", async () => {
-    const { rig, F } = await shared(2);
-    const [a, b] = rig.devices;
-    const third = rigIdentity(2);
-    const at = Date.now();
-    await rig.run(b.engine.leaveFolder(F));
-    await rig.settle();
-    // Device 1's copy knows that the third was removed, and that device 0 invites it again.
-    const gone: Member = {
-      deviceId: third.id, name: "C", publicKey: third.publicKey, addedBy: a.id, addedAt: 1, acceptedAt: 1, removedAt: at,
-      updatedAt: at, updatedBy: a.id,
-    };
-    await rig.run(b.db.updateFolder(F, (f) => ({ ...f!, members: [...f!.members, gone] })));
-    await rig.run(b.engine.reloadFolders());
-    const later = at + DAY;
-    const held = (await record(rig, 1, F))!;
-    const members = held.members.map((m): Member => ({
-      ...m, removedAt: undefined, updatedAt: later, ...(m.deviceId === b.id ? { acceptedAt: undefined, addedAt: later } : {}),
-    }));
-    const frame = { t: "FOLDER_OFFER", folder: JSON.parse(JSON.stringify({ ...toShared(held), members })) };
-    const peer = { peerId: third.id, channel: { ...stubChannel() }, send: () => {} };
-    b.engine.peerUp(peer);
-    b.engine.onFrame(third.id, frame);
-    await rig.settle();
-    expect(b.engine.listOffers()).toEqual([]);
-    expect((await record(rig, 1, F))!.members.find((m) => m.deviceId === third.id)).toEqual(gone);
+  it("an offer from a device we know as removed counts only if we left and its membership is newer", async () => {
+    for (const [status, ahead, shown] of [["left", DAY, true], ["left", -DAY, false], ["offered", DAY, false]] as const) {
+      const { rig, F } = await shared(2);
+      const [a, b] = rig.devices;
+      const third = rigIdentity(2);
+      const at = Date.now();
+      await rig.run(b.engine.leaveFolder(F));
+      await rig.settle();
+      if (status === "offered") {
+        await offer(rig, 0, F, 1);
+        await rig.settle();
+      }
+      const gone: Member = {
+        deviceId: third.id, name: "C", publicKey: third.publicKey, addedBy: a.id, addedAt: 1, acceptedAt: 1, removedAt: at,
+        updatedAt: at, updatedBy: a.id,
+      };
+      await rig.run(b.db.updateFolder(F, (f) => ({ ...f!, members: [...f!.members, gone] })));
+      await rig.run(b.engine.reloadFolders());
+      const before = b.engine.listOffers();
+      const held = (await record(rig, 1, F))!;
+      const members = held.members.map((m): Member => {
+        if (m.deviceId === b.id) return { ...m, removedAt: undefined, acceptedAt: undefined, addedAt: at + DAY, updatedAt: at + DAY };
+        return m.deviceId === third.id ? { ...m, removedAt: undefined, addedAt: at + ahead, updatedAt: at + ahead } : m;
+      });
+      b.engine.peerUp({ peerId: third.id, channel: stubChannel(), send: () => {} });
+      b.engine.onFrame(third.id, JSON.parse(JSON.stringify({ t: "FOLDER_OFFER", folder: { ...toShared(held), members } })));
+      await rig.settle();
+      expect(b.engine.listOffers()).toEqual(shown ? [{ folderId: F, name: "Photos", from: third.id }] : before);
+      if (!shown) expect((await record(rig, 1, F))!.members.find((m) => m.deviceId === third.id)).toEqual(gone);
+    }
   });
 
   it.each(["FOLDER_OFFER", "FOLDER_META"])("a %s with a key that is not its member's ends the session", async (t) => {
@@ -812,6 +843,157 @@ const stubChannel = () => ({
   close: () => {},
   addEventListener: () => {},
   removeEventListener: () => {},
+});
+
+describe("when something fails or comes early", () => {
+  it("an offer that comes before the engine has started is not lost, and the link stays", async () => {
+    const { rig, F } = await alone(2);
+    await offer(rig, 0, F, 1);
+    const folder = toShared((await record(rig, 0, F))!);
+    const { db, cache } = rig.devices[1];
+    const make = () =>
+      new SyncEngine({
+        me: rig.devices[1].id, self: () => ({ name: "", publicKey: "" }), db, cache,
+        openStore: async (id) => rig.devices[1].store(id), now: Date.now,
+      });
+    const from = rig.devices[0].id;
+    for (const ended of [true, false]) {
+      const engine = make();
+      const close = vi.fn();
+      engine.peerUp({ peerId: from, channel: { ...stubChannel(), close }, send: () => {} });
+      engine.onFrame(from, { t: "FOLDER_OFFER", folder });
+      await rig.elapse(50);
+      expect(close).not.toHaveBeenCalled();
+      // A new link: the peer says everything again on that one.
+      if (ended) engine.peerUp({ peerId: from, channel: stubChannel(), send: () => {} });
+      await rig.run(engine.start());
+      await rig.elapse(50);
+      expect(engine.listOffers()).toHaveLength(ended ? 0 : 1);
+      await rig.run(engine.stop());
+    }
+  });
+
+  it.each(["remove", "leave"] as const)("%s takes effect although the folders can't be read afterwards", async (what) => {
+    quietErrors();
+    const { rig, F } = await shared(2);
+    const [a, b] = rig.devices;
+    const act = () => rig.run(what === "remove" ? a.engine.removeMember(F, b.id) : a.engine.leaveFolder(F));
+    const list = vi.spyOn(a.db, "listFolders").mockRejectedValueOnce(new Error("no"));
+    await act().catch(() => {});
+    expect(list).toHaveBeenCalled();
+    const from = rig.frames.length;
+    let chunks = 0;
+    rig.onSend = (i, to, x) => {
+      if (i === 0 && to === 1 && x === "chunk") chunks++;
+    };
+    a.store(F).userWrite("secret.txt", "secret");
+    await rig.run(a.engine.scan(F).catch(() => {}));
+    await rig.settle();
+    const sent = () => sentTo(rig, 1, from);
+    expect(sent().some((f) => f.t === "INDEX")).toBe(false);
+    expect(chunks).toBe(0);
+    const hello = sentTo(rig, 1).filter((f) => f.t === "HELLO").at(-1);
+    expect(hello).toMatchObject({ folders: [] });
+    // The peer was told, and doing it again tells it again.
+    const before = (await record(rig, 1, F))!;
+    if (what === "remove") expect(before.status).toBe("left");
+    else expect(await memberIn(rig, 1, F, 0)).toHaveProperty("removedAt");
+    const again = rig.frames.length;
+    await act();
+    expect(sentTo(rig, 1, again).map((f) => f.t)).toContain("FOLDER_META");
+    await rig.settle();
+    if (what === "leave") expect((await rig.run(a.db.allRows(F))).size).toBe(0);
+  });
+
+  it("accepting again starts a folder that could not start the first time, which shows meanwhile", async () => {
+    quietErrors();
+    const { rig, F } = await alone(2);
+    rig.connect(0, 1);
+    await offer(rig, 0, F, 1);
+    await rig.settle();
+    vi.spyOn(rig.devices[1].db, "listFolders").mockRejectedValueOnce(new Error("no"));
+    await accept(rig, 1, F).catch(() => {});
+    expect(rig.devices[1].engine.listOffers()).toEqual([]);
+    await rig.settle();
+    expect(status(rig, 1, F)).toMatchObject({ state: "attention", attention: "store" });
+    await accept(rig, 1, F);
+    await rig.settle();
+    rig.expectConverged(F);
+    expect(status(rig, 1, F)!.state).toBe("up-to-date");
+  });
+
+  it.each(["scan", "link"])("a folder whose old index can't be deleted shows, and is tried again by a %s", async (by) => {
+    quietErrors();
+    const { rig, F } = await shared(2);
+    const b = rig.devices[1];
+    const wipe = vi.spyOn(b.db, "deleteFolderData").mockRejectedValue(new Error("no"));
+    await rig.run(b.engine.leaveFolder(F));
+    await rig.settle();
+    expect(status(rig, 1, F)).toBeUndefined();
+    await offer(rig, 0, F, 1);
+    await rig.settle();
+    await accept(rig, 1, F);
+    await rig.settle();
+    expect(status(rig, 1, F)).toMatchObject({ name: "Photos", state: "attention", attention: "store" });
+    wipe.mockRestore();
+    if (by === "scan") await rig.run(b.engine.scan(F));
+    else {
+      rig.disconnect(0, 1);
+      rig.connect(0, 1);
+    }
+    await rig.settle();
+    expect(status(rig, 1, F)!.state).toBe("up-to-date");
+    rig.expectConverged(F);
+  });
+});
+
+describe("members that invite each other", () => {
+  async function meet(rig: Rig, F: string): Promise<void> {
+    for (const [i, j] of [[0, 1], [1, 0]]) {
+      await offer(rig, i, F, j);
+      await rig.settle();
+    }
+    for (const i of [0, 1]) {
+      expect((await record(rig, i, F))!.status).toBe("active");
+      expect(rig.devices[i].engine.listOffers()).toEqual([]);
+      for (const j of [0, 1]) {
+        const m = (await memberIn(rig, i, F, j))!;
+        expect(m).toHaveProperty("acceptedAt");
+        expect(m).not.toHaveProperty("removedAt");
+      }
+    }
+    await write(rig, 0, F, "from-0.txt");
+    await write(rig, 1, F, "from-1.txt");
+    expect(names(rig, 1, F)).toEqual(names(rig, 0, F));
+    expect(names(rig, 0, F)).toEqual(expect.arrayContaining(["from-0.txt", "from-1.txt"]));
+    const quiet = rig.frames.length;
+    await rig.elapse(5000);
+    expect(rig.frames).toHaveLength(quiet);
+  }
+
+  it.each([0, 30_000])("after each has removed the other, with clocks %i ms apart", async (apart) => {
+    const { rig, F } = await shared(2);
+    rig.devices[1].clockAhead = apart;
+    rig.disconnect(0, 1);
+    await rig.run(rig.devices[0].engine.removeMember(F, rig.devices[1].id));
+    await rig.run(rig.devices[1].engine.removeMember(F, rig.devices[0].id));
+    rig.connect(0, 1);
+    await rig.settle();
+    await meet(rig, F);
+  });
+
+  it("when one had never heard of the other", async () => {
+    const { rig, F } = await alone(3);
+    // Device 2 invites device 0, and device 1 knows nothing of that.
+    await rig.share(F, 1, 2);
+    const strip = (f: FolderRecord | null) => ({ ...f!, members: f!.members.filter((m) => m.deviceId !== rig.devices[0].id) });
+    await rig.run(rig.devices[1].db.updateFolder(F, strip));
+    await rig.run(rig.devices[1].engine.reloadFolders());
+    await rig.run(rig.devices[0].engine.removeMember(F, rig.devices[1].id));
+    rig.connect(0, 1);
+    await rig.settle();
+    await meet(rig, F);
+  });
 });
 
 describe("news between members", () => {

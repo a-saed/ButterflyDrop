@@ -13,6 +13,9 @@ import type { DeviceId, Entry } from "./types";
 /** How far ahead of our clock our own version counter may be in a peer's entry. */
 const MAX_AHEAD_MS = 24 * 60 * 60 * 1000;
 
+/** Sharing frames kept until the engine has started. */
+const MAX_HELD = 1000;
+
 type Claim = { epoch: string; headSeq: number };
 export type SharingFrame = Extract<
   EngineFrame,
@@ -31,11 +34,15 @@ export interface SessionHost {
   cache: ChunkCache;
   runners: ReadonlyMap<string, FolderRunner>;
   chunkSaved(hash: string, received: boolean): void;
+  hasStarted(): boolean;
   /** The peer says something about who shares what. The keys in it belong to their members. */
   sharingFrame(peerId: DeviceId, f: SharingFrame): Promise<void>;
   /** The session has ended, by itself or through `close`. Called once. */
   sessionClosed(session: PeerSession): void;
 }
+
+const isSharing = (f: EngineFrame): f is SharingFrame =>
+  f.t === "FOLDER_OFFER" || f.t === "FOLDER_META" || f.t === "FOLDER_ACCEPT" || f.t === "FOLDER_DECLINE";
 
 /** Whether `deviceId` is made from `publicKey`, written in the one way that every device writes it. */
 export async function isKeyOf(deviceId: DeviceId, publicKey: string): Promise<boolean> {
@@ -60,6 +67,8 @@ export class PeerSession {
   private claims = new Map<string, Claim>();
   /** The last of each kind that came for a folder before its exchange was there. */
   private readonly early = new Map<string, Early>();
+  /** Sharing frames that came before the engine had started; the peer says them only once per link. */
+  private held: SharingFrame[] = [];
   private readonly onChannelClose = () => this.close();
 
   /** `previous`: the peer's last session. Its last frame may still be moving the cursors this one starts from. */
@@ -123,11 +132,21 @@ export class PeerSession {
     if (this.closed) return;
     const f = parseFrame(raw);
     if (!f) return this.fail(`malformed ${raw.t} frame`);
+    if (isSharing(f) && !this.host.hasStarted()) {
+      if (this.held.length < MAX_HELD) this.held.push(f);
+      else console.error(`[sync] too many frames from ${this.link.peerId} before the start; dropping ${f.t}`);
+      return;
+    }
     // Not queued: a chunk must not wait until an index batch is saved.
     if (f.t === "CHUNK_REQ") this.uploader.request(f);
     else if (f.t === "CANCEL") this.uploader.cancel(f.requestId);
     else if (f.t === "CHUNK_ERR") this.downloader.onError(f.requestId);
     else this.enqueue(() => this.handle(f));
+  }
+
+  /** Call once the engine has started. */
+  releaseHeld(): void {
+    for (const f of this.held.splice(0)) this.enqueue(() => this.handle(f));
   }
 
   onChunk(streamId: number, data: Uint8Array): boolean {
@@ -137,6 +156,7 @@ export class PeerSession {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.held = [];
     this.link.channel.removeEventListener("close", this.onChannelClose);
     this.downloader.close();
     this.uploader.close();

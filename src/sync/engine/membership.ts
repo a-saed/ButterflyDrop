@@ -67,14 +67,21 @@ export interface Hearing {
 export function hear(mine: SharedFolder, theirs: SharedFolder, { me, now, from, offer }: Hearing): SharedFolder {
   const trusted = isActiveMember(mine, from);
   const active = isActiveMember(mine, me);
-  // We may have been away when the sender joined. One that we know was removed can't come back this way.
-  const invites = offer && !active && findMember(mine, from)?.removedAt === undefined;
+  const sender = findMember(mine, from);
+  // Of a folder we left our copy is old, so a sender it has as removed may have been invited again since.
+  const hasLeft = findMember(mine, me)?.removedAt !== undefined;
+  const isBack = () => hasLeft && isActiveMember(mergeFolder(mine, theirs), from);
+  // We may have been away when the sender joined.
+  const invites = offer && !active && (sender?.removedAt === undefined || isBack());
+  // Two active members may each have the other as invited only. Each says again that it has accepted.
+  const reinvites = offer && active && sender !== undefined && sender.removedAt === undefined;
 
   const counts = (held: Member | undefined, said: Member): Member | null => {
-    if (said.deviceId === me) return held && (trusted || invites) ? aboutUs(held, said, now) : null;
+    if (said.deviceId === me) return held && (trusted || invites || reinvites) ? aboutUs(held, said, now) : null;
     // Whoever is removed gets nothing more, so that much we take from anyone who may invite us.
     if (invites && !trusted && (!held || said.removedAt !== undefined)) return said;
     if (said.deviceId !== from && !trusted) return null;
+    if (invites && held?.removedAt !== undefined) return said;
     if (!held) return trusted ? said : null;
     if (active && held.removedAt !== undefined && said.removedAt === undefined && isSameInvitation(held, said)) {
       return isLater(said, held) ? { ...held, updatedAt: nextTime(now, said.updatedAt), updatedBy: me } : null;
