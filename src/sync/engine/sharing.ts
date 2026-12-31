@@ -3,14 +3,12 @@ import { randomB64url } from "../core/encoding";
 import type { FolderDb } from "./folderDb";
 import { Lane } from "./lane";
 import { findMember, hear, isActiveMember, mergeFolder, nextTime } from "./membership";
-import { MAX_MEMBERS, MAX_NAME, type EngineFrame, type SharedFolder } from "./protocol";
+import { MAX_MEMBER_RECORDS, MAX_MEMBERS, MAX_NAME, type SharedFolder } from "./protocol";
 import { isKeyOf, type PeerSession, type SharingFrame } from "./session";
 import type { DeviceId, FolderRecord, Member } from "./types";
 
 /** Offers from one peer that may wait for an answer, so that it can't fill the database with them. */
 const MAX_OFFERS = 100;
-
-type FolderFrame = Extract<EngineFrame, { folder: SharedFolder }>;
 
 export interface SharingHost {
   me: DeviceId;
@@ -73,7 +71,12 @@ export class Sharing {
         if (held.acceptedAt === undefined) this.sendTo(deviceId, record);
         return null;
       }
-      if (!held && record.members.length >= MAX_MEMBERS) throw new Error(`a folder has at most ${MAX_MEMBERS} members`);
+      if (record.members.filter((m) => m.removedAt === undefined).length >= MAX_MEMBERS) {
+        throw new Error(`a folder has at most ${MAX_MEMBERS} members`);
+      }
+      if (!held && record.members.length >= MAX_MEMBER_RECORDS) {
+        throw new Error(`a folder can't have had more than ${MAX_MEMBER_RECORDS} members`);
+      }
       const at = nextTime(this.host.now(), held?.updatedAt ?? 0);
       const invited: Member = {
         deviceId, name: deviceName(name), publicKey, addedBy: me, addedAt: at, updatedAt: at, updatedBy: me,
@@ -124,7 +127,6 @@ export class Sharing {
 
   receive(from: DeviceId, f: SharingFrame): Promise<void> {
     return this.run(async () => {
-      if (f.t === "FOLDER_ACCEPT" || f.t === "FOLDER_DECLINE") return this.receiveAnswer(from, f);
       const { me, db, now } = this.host;
       const { folder } = f;
       const us = findMember(folder, me);
@@ -160,21 +162,9 @@ export class Sharing {
     if (!isSame(after, theirs)) this.host.sessions.get(from)?.send(frame);
   }
 
-  /** A short form of the FOLDER_META that says the same. */
-  private async receiveAnswer(from: DeviceId, { t, folderId }: Extract<SharingFrame, { folderId: string }>) {
-    const { me, db } = this.host;
-    const record = await db.getFolder(folderId);
-    const held = record && findMember(record, from);
-    if (!held || !isActiveMember(record, me) || held.removedAt !== undefined) return;
-    if (t === "FOLDER_ACCEPT" && held.acceptedAt !== undefined) return;
-    // Without our clock: whatever the peer itself has written, or will write, must win.
-    const answered = this.changed(held, t === "FOLDER_ACCEPT" ? "acceptedAt" : "removedAt", from, 0);
-    await this.save(record, withMember(record, answered));
-  }
-
-  private changed(m: Member, what: "acceptedAt" | "removedAt", by = this.host.me, now = this.host.now()): Member {
-    const at = nextTime(now, m.updatedAt);
-    return { ...m, [what]: at, updatedAt: at, updatedBy: by };
+  private changed(m: Member, what: "acceptedAt" | "removedAt"): Member {
+    const at = nextTime(this.host.now(), m.updatedAt);
+    return { ...m, [what]: at, updatedAt: at, updatedBy: this.host.me };
   }
 
   private async answer(
@@ -271,7 +261,7 @@ export class Sharing {
   }
 
   /** What `peerId` may and should know about the folder. */
-  private frameFor(peerId: DeviceId, record: FolderRecord): FolderFrame | null {
+  private frameFor(peerId: DeviceId, record: FolderRecord): SharingFrame | null {
     const { me } = this.host;
     const peer = findMember(record, peerId);
     const wasMember = findMember(record, me)?.acceptedAt !== undefined;
@@ -289,7 +279,7 @@ export class Sharing {
   }
 }
 
-const isOffer = ({ t, folder }: FolderFrame, to: DeviceId) =>
+const isOffer = ({ t, folder }: SharingFrame, to: DeviceId) =>
   t === "FOLDER_OFFER" && findMember(folder, to)?.removedAt === undefined;
 
 const withMember = <T extends SharedFolder>(f: T, m: Member): T => ({

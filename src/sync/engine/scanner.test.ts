@@ -480,6 +480,44 @@ describe("scanFolder", () => {
     expect(await r.scannedSeq()).toBe(450);
   });
 
+  it("commits large files as soon as enough bytes are hashed, before it goes on to the next one", async () => {
+    const r = await rig();
+    await r.store.mkdir("d");
+    for (const name of ["a", "b", "c", "e", "f"]) r.store.userWrite(name, "x".repeat(name === "b" ? 100 : 40));
+    r.store.userWrite("old", "x");
+    await r.scan({ batchBytes: 1000 });
+    for (const name of ["a", "b", "c", "e", "f"]) r.store.userWrite(name, "y".repeat(name === "b" ? 100 : 40));
+    r.store.userDelete("old");
+    await r.store.mkdir("d2");
+
+    const events: unknown[] = [];
+    const { read } = r.store;
+    vi.spyOn(r.store, "read").mockImplementation((path) => (events.push(path), read.call(r.store, path)));
+    const { commit } = r.db;
+    vi.spyOn(r.db, "commit").mockImplementation((id, rows, o) => {
+      events.push([rows.map((c) => c.entry.path), o?.scanDone]);
+      return commit(id, rows, o);
+    });
+    await r.scan({ batchBytes: 80 });
+    expect(events).toEqual([
+      "a", "b", [["d2", "a", "b"], false],
+      "c", "e", [["c", "e"], false],
+      "f", [["f", "old"], true],
+    ]);
+    expect(await r.scannedSeq()).toBe(await r.head());
+  });
+
+  it("content that turns out unchanged doesn't count towards a commit", async () => {
+    const r = await rig();
+    for (const name of ["a", "b", "c"]) r.store.userWrite(name, "x".repeat(100));
+    await r.scan();
+    r.clock.now += 1000;
+    for (const name of ["a", "b"]) r.store.userWrite(name, "x".repeat(100));
+    const commit = vi.spyOn(r.db, "commit");
+    await r.scan({ batchBytes: 80 });
+    expect(commit).not.toHaveBeenCalled();
+  });
+
   it("skips a new dir that is gone or has become a file after the settle wait", async () => {
     const r = await rig();
     await r.store.mkdir("gone");

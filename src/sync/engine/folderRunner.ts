@@ -8,6 +8,7 @@ import { countMissingFiles, EMPTIED_MIN_FILES, scanFolder } from "./scanner";
 import type { ChunkCache, LocalStore } from "./store";
 import type { ChunkFailure } from "./transfer";
 import type { DeviceId, FolderRecord, Hash, PendingRow } from "./types";
+import { WriteFailures } from "./writeFailures";
 
 const MAX_RESCANS = 3;
 /** An apply looks at every pending row, so it waits for news about this share of them, or for the timer. */
@@ -29,7 +30,12 @@ export interface FolderStatus {
   /** Files here that the last scan could not read, or whose names can't be synced. They don't change `state`. */
   skipped: string[];
   conflicts: string[];
-  peers: { deviceId: DeviceId; state: "disconnected" | "exchanging-index" | "transferring" | "up-to-date" }[];
+  peers: {
+    deviceId: DeviceId;
+    state: "disconnected" | "exchanging-index" | "transferring" | "up-to-date";
+    /** Why nothing is exchanged although there may be a link: what the peer did, as in "Phone sent something…". */
+    problem?: string;
+  }[];
 }
 
 /** Of a folder without a runner: it `failed` to start, or only waits for its last runner to finish. */
@@ -64,6 +70,8 @@ export interface RunnerHost {
   /** A chunk could not be saved: ask no peer for more for a while. */
   storageFailed(): void;
   storagePaused(): boolean;
+  /** For the status of the peer. */
+  problemWith(peerId: DeviceId): string | undefined;
 }
 
 class StoppedError extends Error {
@@ -90,6 +98,8 @@ export class FolderRunner {
   /** Since this runner started; before that, the index says nothing about the store. */
   private scanned = false;
   private queuedScan: Promise<void> | undefined;
+  /** The queued scan is to be followed by another try at what could not be written. */
+  private retryWrites = false;
 
   private applying = false;
   private applyQueued = false;
@@ -106,6 +116,7 @@ export class FolderRunner {
   /** Our position in a peer's journal has advanced since the rows were last listed. */
   private unreviewed = false;
   private readonly needs: ChunkNeeds;
+  private readonly writeFailures: WriteFailures;
   private markQueued = false;
   private storageFull = false;
   private readonly conflicts = new Set<string>();
@@ -115,6 +126,7 @@ export class FolderRunner {
     this.record = record;
     this.host = host;
     this.needs = new ChunkNeeds(host.now, () => this.poke(0, true));
+    this.writeFailures = new WriteFailures(host.now, () => this.poke(0, true));
     this.whenStopped = new Promise((_, reject) => (this.setStopped = reject));
     this.whenStopped.catch(() => {});
     const { db } = host;
@@ -201,10 +213,17 @@ export class FolderRunner {
     }
   }
 
-  /** Resolves once a scan that began after the call is done. A failure shows in the status. */
-  scan(): Promise<void> {
+  /**
+   * Resolves once a scan that began after the call is done. A failure shows in the status. `retryWrites`: files that
+   * could not be written are then tried again, without waiting for the minute to pass.
+   */
+  scan(retryWrites = false): Promise<void> {
+    this.retryWrites ||= retryWrites;
     this.queuedScan ??= this.job(async () => {
       this.queuedScan = undefined;
+      // Not at the call: an apply that was still running then could add failures.
+      if (this.retryWrites) this.writeFailures.clear();
+      this.retryWrites = false;
       await this.scanNow();
       this.scanDone();
     });
@@ -224,7 +243,7 @@ export class FolderRunner {
     this.exchanges.set(x.peerId, x);
     this.changed();
     // Asks for the peer's index and applies, which also retries what failed before.
-    void this.scan();
+    void this.scan(true);
   }
 
   detach(x: Exchange): void {
@@ -308,6 +327,7 @@ export class FolderRunner {
     this.applyTimer = undefined;
     this.needs.clear();
     await this.lane.run(async () => {});
+    this.writeFailures.clear();
   }
 
   status(): FolderStatus {
@@ -317,7 +337,10 @@ export class FolderRunner {
 
     const peers: FolderStatus["peers"] = record.members
       .filter(({ deviceId }) => deviceId !== this.host.me && isActiveMember(record, deviceId))
-      .map(({ deviceId }) => ({ deviceId, state: this.peerState(deviceId) }));
+      .map(({ deviceId }) => {
+        const problem = this.host.problemWith(deviceId);
+        return { deviceId, state: this.peerState(deviceId), ...(problem !== undefined && { problem }) };
+      });
     const connected = peers.filter((p) => p.state !== "disconnected");
     const attention = record.emptied
       ? "emptied"
@@ -421,14 +444,17 @@ export class FolderRunner {
     }
   }
 
-  /** Hashing a large folder takes minutes; this ends a scan soon after `stop`. */
-  private untilStopped(store: LocalStore): LocalStore {
-    return new Proxy(store, {
+  /**
+   * Hashing a large folder, or writing a large file, takes minutes; this ends it soon after `stop`. Without `keys`,
+   * no method works any more then.
+   */
+  private untilStopped<T extends object>(target: T, keys?: (keyof T)[]): T {
+    return new Proxy(target, {
       get: (target, key) => {
         const value = Reflect.get(target, key) as unknown;
         if (typeof value !== "function") return value;
         return (...args: unknown[]) => {
-          this.checkRunning();
+          if (!keys || keys.includes(key as keyof T)) this.checkRunning();
           return (value as (...a: unknown[]) => unknown).apply(target, args);
         };
       },
@@ -482,11 +508,16 @@ export class FolderRunner {
 
   /** null if the folder is paused. */
   private async applyRounds(): Promise<Missing | null> {
-    const { me, now, settle, cache } = this.host;
+    const { me, now, settle } = this.host;
+    // Only what supplies the content chunk by chunk, so that a write that got all of it is still journaled. Cut off
+    // before that, the file would look like the user's at the next start.
+    const cache = this.untilStopped(this.host.cache, ["get"]);
     for (let rescans = 0; ; rescans++) {
       if (!this.mayApply) return null;
       const before = rescans === MAX_RESCANS ? await this.db.listPending(this.folderId) : [];
-      const deps = { db: this.db, store: this.store!, me, now, settle, cache };
+      const store = this.untilStopped(this.store!, ["readRange"]);
+      const { db, writeFailures } = this;
+      const deps = { db, store, me, now, settle, cache, writeFailures };
       const { conflicts, missing, rescan } = await applyPending(this.folderId, deps);
       for (const path of conflicts) this.conflicts.add(path);
       if (!rescan) return missing;

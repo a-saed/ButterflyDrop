@@ -1,3 +1,4 @@
+import { canonicalJson } from "../core/canonical";
 import { ChunkSource, hashAt, isAsIndexed, MissingChunkError, storedContent, StuckError, writeContent } from "./content";
 import type { RowChange } from "./folderDb";
 import { conflictPath, isIgnored, normalisePath } from "./paths";
@@ -5,9 +6,12 @@ import type { ScanDeps } from "./scanner";
 import { ChangedError, NotEmptyError, NotFoundError, type ChunkCache } from "./store";
 import type { ChunkRef, Entry, LocalRow, Observed, PendingRow, Vv } from "./types";
 import { bumpVv, compareVv, isTooLong, joinVv, resolve, sameContent } from "./versions";
+import type { WriteFailures } from "./writeFailures";
 
 export interface ApplyDeps extends ScanDeps {
   cache: ChunkCache;
+  /** Kept from call to call. Without it, every call tries to write every row. */
+  writeFailures?: WriteFailures;
 }
 
 export interface ApplyResult {
@@ -24,6 +28,18 @@ type Outcome = "done" | "waiting" | { missing: ChunkRef[] };
 type Update = { row: PendingRow; local: LocalRow | null; vv: Vv };
 
 const SHORT_NAME = 6;
+
+/** Writing the row failed lately; it is not tried yet. */
+class PostponedError extends Error {
+  override name = "PostponedError";
+}
+
+/** Another version, or other content here, is another attempt. The same version from two peers is one. */
+const attemptKey = ({ path, kind, deleted, hash, vv }: Entry, local: LocalRow | null) =>
+  canonicalJson([path, kind, deleted, hash, vv, local?.contentSeq ?? 0]);
+
+/** The same for all names that a case-insensitive disk could take for one another. */
+const foldName = (path: string) => path.toUpperCase().toLowerCase().normalize("NFC");
 
 /** Call before the store is changed: what can't be journaled must not be in it. */
 function checkLength(vv: Vv): void {
@@ -71,6 +87,10 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
   const awaitingDeletes = new Set<string>();
   /** Parents known to be dirs, in the store and not files in the index. */
   const knownDirs = new Set<string>();
+  /** Rows whose writing failed in this pass, or lately, with their attempt's key. */
+  const unwritten = new Map<PendingRow, string>();
+  /** The attempt that the current row has started. */
+  let attempt: string | undefined;
   /** Dirs with something in them that is never synced; listed when first needed. */
   let unsyncedIn: Set<string> | undefined;
 
@@ -80,6 +100,20 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
     lastStamp = bumped.stamp;
     return bumped.vv;
   };
+
+  /**
+   * Call before the first change of the store that a row needs, but after the checks that notice a change of the
+   * user's: those must not wait.
+   */
+  function startWriting({ row, local }: Update): void {
+    const key = attemptKey(row.entry, local);
+    const message = d.writeFailures?.messageFor(key);
+    if (message !== undefined) {
+      unwritten.set(row, key);
+      throw new PostponedError(message);
+    }
+    attempt = key;
+  }
 
   async function commit(change: RowChange, pendingDone: PendingRow[] = []): Promise<void> {
     await d.db.commit(folderId, [change], { lastStamp, pendingDone });
@@ -189,15 +223,18 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
     return true;
   }
 
-  async function applyDelete({ row, local, vv }: Update): Promise<Outcome> {
+  async function applyDelete(u: Update): Promise<Outcome> {
+    const { row, local, vv } = u;
     const { path } = row.entry;
     if (!isAsIndexed(local, await d.store.stat(path))) throw new ChangedError(path);
     if (isLiveFile(local)) {
+      startWriting(u);
       await chunks.rescue(local.entry, row.entry);
       await d.store.trash(path, local.observed!);
     } else if (isLive(local)) {
       const hasChild = await d.db.hasLiveChild(folderId, path);
       if (hasChild && awaitingDeletes.has(path)) return "waiting";
+      startWriting(u);
       if (hasChild || !(await removeDir(path))) {
         return finish(row, { ...dirAt(local.entry, vv), sameContent: true });
       }
@@ -205,12 +242,14 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
     return finish(row, { entry: { ...row.entry, vv }, observed: null });
   }
 
-  async function applyDir({ row, local, vv }: Update, copyLocal: boolean): Promise<Outcome> {
+  async function applyDir(u: Update, copyLocal: boolean): Promise<Outcome> {
+    const { row, local, vv } = u;
     const { path } = row.entry;
     const found = await d.store.stat(path);
     // A dir without a row is one that was made for a child.
     const madeForChild = !isLive(local) && found?.kind === "dir";
     if (!madeForChild && !isAsIndexed(local, found)) throw new ChangedError(path);
+    if (found?.kind !== "dir") startWriting(u);
     if (isLiveFile(local)) {
       if (copyLocal) await keepCopy(local.entry, storedContent(d.store, local));
       else await chunks.rescue(local.entry, row.entry);
@@ -225,13 +264,15 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
   }
 
   /** A file for a path where the store has a dir. The dir goes if it is empty; else the file moves aside. */
-  async function applyFileOverDir({ row, local, vv }: Update, last: boolean): Promise<Outcome> {
+  async function applyFileOverDir(u: Update, last: boolean): Promise<Outcome> {
+    const { row, local, vv } = u;
     const { path } = row.entry;
     // The dir's children may be about to be deleted.
     if (!last) return "waiting";
     const hasChild = await d.db.hasLiveChild(folderId, path);
     if (hasChild && awaitingDeletes.has(path)) return "waiting";
     if (!hasChild && !isLive(local)) throw new ChangedError(path);
+    startWriting(u);
     if (hasChild || !(await removeDir(path))) {
       await keepCopy(row.entry, chunks.content(row.entry));
       return finish(row, { ...dirAt(row.entry, vv), sameContent: isLive(local) });
@@ -257,6 +298,7 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
     const found = await d.store.stat(path);
     if (found?.kind === "dir" && !isLiveFile(local)) return applyFileOverDir(u, last);
     if (!isAsIndexed(local, found)) throw new ChangedError(path);
+    startWriting(u);
     if (!isLiveFile(local)) await makeParentsDirs(path);
     else if (copyLocal) await keepCopy(local.entry, storedContent(d.store, local));
     else await chunks.rescue(local.entry, row.entry);
@@ -300,6 +342,8 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
 
   async function run(row: PendingRow, last: boolean): Promise<Outcome | "failed"> {
     missing.delete(row);
+    unwritten.delete(row);
+    attempt = undefined;
     try {
       let outcome: Outcome;
       try {
@@ -316,8 +360,14 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
       return outcome;
     } catch (error) {
       const changed = error instanceof ChangedError || error instanceof NotFoundError;
-      if (changed || error instanceof StuckError) rescan = true;
-      await setError(row, changed ? undefined : error instanceof Error ? error.message : String(error));
+      const needsScan = changed || error instanceof StuckError;
+      if (needsScan) rescan = true;
+      const message = error instanceof Error ? error.message : String(error);
+      await setError(row, changed ? undefined : message);
+      if (attempt !== undefined && !needsScan) {
+        unwritten.set(row, attempt);
+        d.writeFailures?.add(attempt, message);
+      }
       return "failed";
     }
   }
@@ -332,9 +382,20 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
 
   // Children before their parents. After the files, so that a moved file is still there to copy from.
   const deletes = pending.filter((row) => row.entry.deleted).reverse();
+  const deletedNames = new Set<string>();
   for (const row of deletes) {
-    if ((await run(row, true)) === "done") continue;
+    if ((await run(row, true)) === "done") {
+      if (unwritten.size > 0) deletedNames.add(foldName(row.entry.path));
+      continue;
+    }
     for (const parent of parentsOf(row.entry.path)) awaitingDeletes.add(parent);
+  }
+  // Where a rename changes only the case, the new name can't be written before the old one is gone.
+  for (const [row, key] of deletedNames.size > 0 ? [...unwritten] : []) {
+    const { path, deleted } = row.entry;
+    if (deleted || ![path, ...parentsOf(path)].some((name) => deletedNames.has(foldName(name)))) continue;
+    d.writeFailures?.delete(key);
+    await run(row, true);
   }
   for (const row of waiting) await run(row, true);
 

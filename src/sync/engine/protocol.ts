@@ -16,8 +16,6 @@ export type EngineFrame =
   | { t: "HELLO"; protocol: 2; folders: { folderId: string; epoch: string; headSeq: number }[] }
   | { t: "FOLDER_OFFER"; folder: SharedFolder }
   | { t: "FOLDER_META"; folder: SharedFolder }
-  | { t: "FOLDER_ACCEPT"; folderId: string }
-  | { t: "FOLDER_DECLINE"; folderId: string }
   | { t: "INDEX_REQ"; folderId: string; epoch: string; sinceSeq: number }
   | { t: "INDEX"; folderId: string; epoch: string; fromSeq: number; toSeq: number; headSeq: number; entries: Entry[] }
   | { t: "CHUNK_REQ"; requestId: number; folderId: string; hash: Hash; size: number }
@@ -33,7 +31,10 @@ const PUBLIC_KEY = /^[A-Za-z0-9_-]{1,1024}$/;
 const MIN_CHUNK = 64 * 1024;
 const MAX_CHUNK = 1024 * 1024;
 export const MAX_CHUNKS = 200_000;
+/** Active or invited. */
 export const MAX_MEMBERS = 64;
+/** With those who are out, whose records stay: they must not use up the places of others. */
+export const MAX_MEMBER_RECORDS = 1024;
 export const MAX_NAME = 100;
 const MAX_ENTRIES = 5000;
 const MAX_FOLDERS = 10_000;
@@ -155,7 +156,7 @@ function sharedFolder(v: unknown): SharedFolder {
     nameUpdatedBy: id(f.nameUpdatedBy),
     createdBy: id(f.createdBy),
     createdAt: time(f.createdAt),
-    members: unique(list(f.members, MAX_MEMBERS, member), (m) => m.deviceId),
+    members: unique(list(f.members, MAX_MEMBER_RECORDS, member), (m) => m.deviceId),
   };
 }
 
@@ -173,9 +174,6 @@ function frame(f: Json): EngineFrame {
     case "FOLDER_OFFER":
     case "FOLDER_META":
       return { t, folder: sharedFolder(f.folder) };
-    case "FOLDER_ACCEPT":
-    case "FOLDER_DECLINE":
-      return { t, folderId: id(f.folderId) };
     case "INDEX_REQ":
       return { t, folderId: id(f.folderId), epoch: id(f.epoch), sinceSeq: int(f.sinceSeq) };
     case "INDEX": {

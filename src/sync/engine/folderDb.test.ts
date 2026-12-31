@@ -395,6 +395,79 @@ describe("chunk lookup", () => {
   });
 });
 
+describe("chunk lookup in large files", () => {
+  const CHUNKS = 500;
+  const large = (path: string, first = 0, over: Partial<Entry> = {}) => {
+    const chunks = Array.from({ length: CHUNKS }, (_, i) => ({ hash: `c${first + i}`, size: 10 + i }));
+    return entry(path, { size: chunks.reduce((n, c) => n + c.size, 0), chunks, ...over });
+  };
+  /** Counts the rows of the index that are read, each with its whole chunk list. */
+  const countRows = () => {
+    let rows = 0;
+    const count = (proto: IDBObjectStore | IDBIndex, name: "get" | "getAll") => {
+      const original = proto[name] as (...a: unknown[]) => IDBRequest;
+      vi.spyOn(proto, name).mockImplementation(function (this: IDBObjectStore | IDBIndex, ...args: unknown[]) {
+        const store = "objectStore" in this ? this.objectStore : this;
+        const request = original.apply(this, args);
+        if (store.name === "entries") {
+          request.addEventListener("success", () => (rows += name === "get" ? 1 : (request.result as unknown[]).length));
+        }
+        return request;
+      });
+    };
+    for (const proto of [IDBObjectStore.prototype, IDBIndex.prototype]) for (const n of ["get", "getAll"] as const) count(proto, n);
+    return () => rows;
+  };
+
+  it("reads a file's row once, however many of its chunks are looked up", async () => {
+    const db = await setup();
+    await db.commit(F, [change(large("big")), change(large("copy"))]);
+    const rows = countRows();
+    let offset = 0;
+    for (let i = 0; i < CHUNKS; i++) {
+      const at = { offset, size: 10 + i };
+      expect(await db.findChunk(F, `c${i}`)).toEqual([{ path: "big", ...at }, { path: "copy", ...at }]);
+      offset += 10 + i;
+    }
+    expect(rows()).toBe(2);
+  });
+
+  it("hasChunk reads no row at all", async () => {
+    const db = await setup();
+    await db.commit(F, [change(large("big")), change(tombstone("gone", 1))]);
+    const rows = countRows();
+    expect(await db.hasChunk(F, "c0")).toBe(true);
+    expect(await db.hasChunk(F, "nope")).toBe(false);
+    expect(await db.hasChunk("folder-2", "c0")).toBe(false);
+    expect(rows()).toBe(0);
+  });
+
+  it.each(["this", "another"])("sees at once that a file was changed, through %s connection", async (which) => {
+    const name = nanoid();
+    const db = await setup({}, name);
+    const writer = which === "this" ? db : await open(name);
+    await db.commit(F, [change(large("big"))]);
+    expect(await db.findChunk(F, "c7")).toEqual([{ path: "big", offset: 91, size: 17 }]);
+
+    // One chunk less in front, so all others move.
+    await writer.commit(F, [change(large("big", 1))]);
+    expect(await db.findChunk(F, "c7")).toEqual([{ path: "big", offset: 75, size: 16 }]);
+    expect(await db.findChunk(F, "c0")).toEqual([]);
+
+    // The new journal gives the file the same seq as the old one did.
+    const { localSeq } = (await db.getRow(F, "big"))!;
+    await writer.deleteFolderData(F);
+    expect(await db.findChunk(F, "c7")).toEqual([]);
+    for (let i = 1; i < localSeq; i++) await writer.commit(F, [change(entry("other"))]);
+    await writer.commit(F, [change(large("big", 2))]);
+    expect((await db.getRow(F, "big"))!.localSeq).toBe(localSeq);
+    expect(await db.findChunk(F, "c7")).toEqual([{ path: "big", offset: 60, size: 15 }]);
+
+    await writer.commit(F, [change(tombstone("big", 1))]);
+    expect(await db.findChunk(F, "c7")).toEqual([]);
+  });
+});
+
 describe("transactions", () => {
   it("flushes to disk before reporting writes that move seqs, cursors or the epoch", async () => {
     const db = await setup();

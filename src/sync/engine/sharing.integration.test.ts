@@ -342,11 +342,21 @@ describe("offering and accepting", () => {
     await offer(rig, 0, F, 1);
     expect(await record(rig, 0, F)).toEqual(joined);
 
-    const crowd = Array.from({ length: 62 }, (_, i): Member => ({
-      ...joined!.members[0], deviceId: String(i).padStart(22, "0"), removedAt: 1,
-    }));
-    await rig.run(db.updateFolder(F, (f) => ({ ...f!, members: [...f!.members, ...crowd] })));
+    const { members } = joined!;
+    const crowd = (length: number, over: Partial<Member>) =>
+      Array.from({ length }, (_, i): Member => ({ ...members[0], deviceId: String(i).padStart(22, "0"), ...over }));
+    const fill = (...extra: Member[]) => rig.run(db.updateFolder(F, (f) => ({ ...f!, members: [...members, ...extra] })));
+    await fill(...crowd(62, { acceptedAt: undefined }));
     await refused(invitee(rig, 2), "64");
+    // Not even one that was a member before.
+    await fill(...crowd(62, {}), { ...members[0], ...invitee(rig, 2), removedAt: 1 });
+    await refused(invitee(rig, 2), "64");
+    await fill(...crowd(1022, { removedAt: 1 }));
+    await refused(invitee(rig, 2), "1024");
+    // Those who are out don't use up the 64 places.
+    await fill(...crowd(1021, { removedAt: 1 }));
+    await offer(rig, 0, F, 2);
+    expect((await record(rig, 0, F))!.members).toHaveLength(1024);
   });
 });
 
@@ -552,7 +562,6 @@ describe("leaving and removing", () => {
     for (const folder of [forged({}), forged({ addedAt: at })]) {
       for (const t of ["FOLDER_META", "FOLDER_OFFER"] as const) rig.inject(1, 0, { t, folder });
     }
-    rig.inject(1, 0, { t: "FOLDER_ACCEPT", folderId: F });
     rig.inject(1, 0, { t: "HELLO", protocol: 2, folders: [{ folderId: F, epoch: randomB64url(16), headSeq: 0 }] });
     rig.inject(1, 0, { t: "INDEX_REQ", folderId: F, epoch, sinceSeq: 0 });
     await rig.settle();
@@ -645,8 +654,6 @@ describe("who may say what", () => {
       { t: "FOLDER_OFFER", folder: { ...notMine, members: [stranger] } },
       { t: "FOLDER_OFFER", folder: { ...notMine, members: [before.members[0], { ...stranger, acceptedAt: undefined }] } },
       { t: "FOLDER_OFFER", folder: notMine },
-      { t: "FOLDER_ACCEPT", folderId: F },
-      { t: "FOLDER_DECLINE", folderId: F },
       { t: "INDEX_REQ", folderId: F, epoch, sinceSeq: 0 },
       { t: "INDEX", folderId: F, epoch, fromSeq: 1, toSeq: 1, headSeq: 1, entries: [] },
       { t: "CHUNK_REQ", requestId: 1, folderId: F, hash: "h".repeat(43), size: 5 },
@@ -706,29 +713,6 @@ describe("who may say what", () => {
       expect(await memberIn(rig, 0, F, 0)).not.toHaveProperty("removedAt");
       expect(await memberIn(rig, 0, F, 2)).not.toHaveProperty("removedAt");
     }
-  });
-
-  it("the short answers count for the sender's own record only", async () => {
-    const { rig, F } = await alone(3);
-    rig.connect(0, 1);
-    await offer(rig, 0, F, 1);
-    await offer(rig, 0, F, 2);
-    await rig.settle();
-    const held = (await memberIn(rig, 0, F, 1))!;
-    rig.inject(1, 0, { t: "FOLDER_ACCEPT", folderId: F });
-    await rig.settle();
-    // Just after the invitation, so that whatever the device itself writes is later.
-    expect(await memberIn(rig, 0, F, 1)).toEqual(
-      { ...held, acceptedAt: held.updatedAt + 1, updatedAt: held.updatedAt + 1, updatedBy: held.deviceId });
-    rig.inject(1, 0, { t: "FOLDER_DECLINE", folderId: F });
-    await rig.settle();
-    expect(await memberIn(rig, 0, F, 1)).toHaveProperty("removedAt");
-    rig.inject(1, 0, { t: "FOLDER_ACCEPT", folderId: F });
-    await rig.settle();
-    expect(await memberIn(rig, 0, F, 1)).toHaveProperty("removedAt");
-    const other = (await memberIn(rig, 0, F, 2))!;
-    expect(other).not.toHaveProperty("acceptedAt");
-    expect(other).not.toHaveProperty("removedAt");
   });
 
   it("nobody can accept for us, or take back that we left", async () => {
@@ -818,7 +802,7 @@ describe("who may say what", () => {
   it("a member list never grows past what a frame may hold", async () => {
     const { rig, F } = await shared(2);
     const held = (await record(rig, 1, F))!;
-    const extra = Array.from({ length: 62 }, (_, i): Member => {
+    const extra = Array.from({ length: 1022 }, (_, i): Member => {
       const key = Buffer.from(`extra ${i}`).toString("base64url");
       return { ...held.members[0], deviceId: idOf(key), publicKey: key, removedAt: 1 };
     });
@@ -827,7 +811,7 @@ describe("who may say what", () => {
     send([...held.members, ...extra]);
     send([held.members[0], { ...extra[0], deviceId: idOf(more), publicKey: more }]);
     await rig.settle();
-    expect((await record(rig, 1, F))!.members).toHaveLength(64);
+    expect((await record(rig, 1, F))!.members).toHaveLength(1024);
     rig.disconnect(0, 1);
     rig.connect(0, 1);
     await rig.settle();

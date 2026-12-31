@@ -13,6 +13,8 @@ export interface ScanDeps {
   now: () => number;
   settle: (ms: number) => Promise<void>;
   allowEmpty?: boolean;
+  /** For tests. */
+  batchBytes?: number;
 }
 
 export interface ScanResult {
@@ -23,6 +25,8 @@ export interface ScanResult {
 
 const SETTLE_MS = 1000;
 const BATCH = 200;
+/** Hashing these again takes a phone some seconds: about what may be lost when it kills the tab. */
+const BATCH_BYTES = 256 * 1024 * 1024;
 export const EMPTIED_MIN_FILES = 3;
 
 type Item = { path: string; kind: "file" | "dir" } & Observed;
@@ -189,18 +193,22 @@ export async function scanFolder(folderId: string, d: ScanDeps): Promise<ScanRes
   // Nothing is written above this line.
   let changed = 0;
   let batch: RowChange[] = [];
-  const commit = (scanDone: boolean) => d.db.commit(folderId, batch, { lastStamp, scanDone });
-  // A full batch waits for the next change, so that the last commit is never an empty one.
+  /** Of the files in `batch`. */
+  let hashedBytes = 0;
+  const commit = async (scanDone: boolean) => {
+    await d.db.commit(folderId, batch, { lastStamp, scanDone });
+    batch = [];
+    hashedBytes = 0;
+  };
+  // A full batch waits for the next change, so that the last commit is hardly ever an empty one.
   const add = async (raw: string, entry: Entry | null, observed: Observed | null) => {
     if (!entry) {
       skipped.push(raw);
       return;
     }
-    if (batch.length === BATCH) {
-      await commit(false);
-      batch = [];
-    }
+    if (batch.length === BATCH) await commit(false);
     batch.push({ entry, observed });
+    hashedBytes += entry.size;
     changed++;
   };
 
@@ -215,6 +223,8 @@ export async function scanFolder(folderId: string, d: ScanDeps): Promise<ScanRes
   }
 
   for (const { item, first } of changing) {
+    // Not after hashing the next one, which may be just as large.
+    if (hashedBytes >= (d.batchBytes ?? BATCH_BYTES)) await commit(false);
     const { path, raw } = item;
     const before = await statAs(d.store, path, "file");
     const hashed = before && same(first, before) ? await hashStored(d.store, path) : null;

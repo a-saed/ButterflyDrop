@@ -231,6 +231,41 @@ describe("trash", () => {
   });
 });
 
+describe("on a case-insensitive disk", () => {
+  const insensitive = () => Object.assign(make(), { caseInsensitive: true });
+
+  it("only the exact name finds an entry, and nothing is written or made under another", async () => {
+    const store = insensitive();
+    store.userWrite("Dir/a.txt", "old");
+    const before = store.files();
+    const plain = (p: Promise<unknown>) => expect(p).rejects.toMatchObject({ name: "Error" });
+    expect(await store.stat("Dir/A.txt")).toBeNull();
+    await expect(store.read("Dir/A.txt")).rejects.toThrow(NotFoundError);
+    await expect(store.trash("Dir/A.txt")).rejects.toThrow(NotFoundError);
+    await plain(store.write("Dir/A.txt", source("new"), null));
+    await plain(store.write("dir/b.txt", source("new")));
+    await plain(store.mkdir("dir"));
+    await plain(store.mkdir("dir/sub"));
+    await plain(store.mkdir("Dir/A.TXT"));
+    expect(store.files()).toEqual(before);
+    await store.write("Dir/a.txt", source("new"));
+    expect(await text(store, "Dir/a.txt")).toBe("new");
+    await store.trash("Dir/a.txt");
+    await store.write("Dir/A.txt", source("new"), null);
+    expect([...store.files().keys()]).toEqual(["Dir", "Dir/A.txt"]);
+  });
+
+  it("a user can change the case of a name", () => {
+    const store = insensitive();
+    store.userWrite("Dir/a.txt", "x");
+    store.userWrite("b.txt", "y");
+    store.userMove("Dir", "dir");
+    expect([...store.files().keys()].sort()).toEqual(["b.txt", "dir", "dir/a.txt"]);
+    expect(() => store.userMove("b.txt", "DIR")).toThrow();
+    expect([...store.files().keys()].sort()).toEqual(["b.txt", "dir", "dir/a.txt"]);
+  });
+});
+
 describe("MemoryChunkCache", () => {
   it("stores copies and counts chunks", async () => {
     const cache = new MemoryChunkCache();

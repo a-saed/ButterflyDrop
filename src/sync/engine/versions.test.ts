@@ -85,6 +85,23 @@ describe("resolve", () => {
           expect(beats.has(`${x}>${y}`) && beats.has(`${y}>${z}`) && beats.has(`${z}>${x}`), `${x} ${y} ${z}`)
             .toBe(false);
   });
+  it("a dir beats a file, however new the file is", () => {
+    const [d, f] = [dir(), file("h1", { ...other, mtime: 999 })];
+    expect(resolve(d, f)).toBe("keep");
+    expect(resolve(f, d)).toBe("take-and-copy-local");
+  });
+  it("a live entry beats a concurrent tombstone, however new the delete is", () => {
+    for (const live of [file("h1"), dir()]) {
+      const gone = tombstone({ ...other, mtime: 999, deletedAt: 999 });
+      expect(resolve(live, gone)).toBe("keep");
+      expect(resolve(gone, live)).toBe("take");
+    }
+  });
+  it("on equal mtime the greater modifiedBy wins, whatever the hashes", () => {
+    const [a, b] = [file("h2"), file("h1", other)];
+    expect(resolve(a, b)).toBe("take-and-copy-local");
+    expect(resolve(b, a)).toBe("keep");
+  });
   it("same mtime and author, different hash: one side wins", () => {
     const a = file("h1", { vv: { a: 1 } });
     const b = file("h2", { vv: { b: 1 } });

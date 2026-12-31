@@ -63,11 +63,11 @@ Existing stack constraints: React 19, TypeScript, Vite, Tailwind + shadcn/ui, pn
 
 Three nouns. Everything else derives from them.
 
-**Device.** This browser profile on this machine. Has a `deviceId` (nanoid 21), a non-extractable ECDSA P-256 keypair stored in IndexedDB, a display name (editable; default like "Abdulrhman's Pixel 8 · Chrome"), a platform descriptor, and a capability set detected at startup.
+**Device.** This browser profile on this machine. Has a `deviceId` (the first 22 base64url characters of the SHA-256 of its public key), a non-extractable ECDSA P-256 keypair stored in IndexedDB, a display name (editable; default like "Abdulrhman's Pixel 8 · Chrome"), a platform descriptor, and a capability set detected at startup.
 
 **Trusted device.** Another device whose public key this device has verified through pairing. Trust is symmetric and stored on both sides: `{deviceId, publicKey (SPKI), name, platform, trustedAt, lastSeenAt}`. Removing trust is local and immediate.
 
-**Folder.** A named set of files shared among a set of devices: `{folderId (nanoid 21), name, members: Member[], createdBy, createdAt}`. Each member additionally has a *local placement* for it (§7). A folder can contain one file; "sync anything" is covered by this.
+**Folder.** A named set of files shared among a set of devices: `{folderId (22 base64url characters: 16 random bytes), name, members: Member[], createdBy, createdAt}`. Each member additionally has a *local placement* for it (§7). A folder can contain one file; "sync anything" is covered by this.
 
 Membership rules (my call):
 - A device becomes a member only after it **accepts** an offer (§6.7 `FOLDER_OFFER`). Until then nothing about the folder is downloaded.
@@ -76,6 +76,7 @@ Membership rules (my call):
 - Offers and metadata travel only over DataChannels between members; an offer to C can be delivered by any member that is online with C and has C in `members` with no `acceptedAt`. Pending offers are persisted on the receiving side.
 - **Who may say what** (added 2026-12-31). An active member's word counts for the name and for everyone else. Whether a device has accepted or left is its own to say; about us, others can only invite or remove. An invited device can only accept or leave, a removed or unknown one can say nothing, except that a valid offer reaches a device that is not active. An acceptance never undoes the removal of the same invitation; a new invitation has a new `addedAt`. An offer from a device we know as removed is ignored, unless we have left the folder and the offer shows a newer invitation of that device.
 - A removed device is told only its own record. A device that leaves keeps its files, deletes its index and gets a new `epoch` (§6.1) if it joins again.
+- **Limits** (added 2027-01-01). A folder has at most 64 members that are active or invited; inviting another is refused. The records of removed devices stay and don't use up those places. Up to 1024 records in all are accepted from peers; at that number nobody new can be invited.
 
 Pairs, sessions and relays from the old design no longer exist as concepts.
 
@@ -201,6 +202,12 @@ interface LocalStore {                                    // amended 2026-12-31
 
 `stat` must match the stored name **exactly**, case included, on case-insensitive file systems too, while an NFC path still finds a name stored as NFD; otherwise a rename that changes only case is lost.
 
+What else every store must keep to (added 2027-01-01):
+- **All methods resolve names as `stat` does.** `write` and `mkdir` reject with a plain error if they would open an entry under another name: one that differs only by case, in a parent segment too. Otherwise a peer's rename of `a.txt` to `A.txt` would end with the file gone under both names, and a peer's different `A.txt` would replace our `a.txt`. The renamed file waits, and is written in the same pass as soon as the delete of the old name is applied. A different one stays an error until one of the two is renamed.
+- `write` resolves only once the bytes are flushed. A store is handed to the engine only after half-written files are repaired.
+- Errors are instances of the engine's classes (`NotFoundError`, `ChangedError`, `NotEmptyError`), also those that come from a worker or began as a `DOMException`. Any other error means "try again later".
+- **A file that can't be written** (or trashed, or a dir that can't be made) gets an error and is tried again after 60 s, not at every apply, as each try writes all of it. It is tried at once for a new version of it, after a new link, or when a scan is asked for. Changes of the user's at that path are still noticed meanwhile.
+
 - **`OpfsStore`** (every browser): files under `/sync/folders/<folderId>/…`, written by a storage worker through `FileSystemSyncAccessHandle`. Atomicity: where `FileSystemFileHandle.move()` exists, write to `/sync/tmp/<id>` and move into place; where it does not (WebKit), write an **intent marker** `{folderId, path, hash}` to IndexedDB, write the final file in place (`truncate(0)`, write all, `flush`), then clear the marker. On startup any remaining marker causes the file to be re-verified against `hash` and re-assembled from the CAS (chunks are retained in the CAS until the marker clears). Deletes move into `/sync/trash/<folderId>/<timestamp>-<path>` (§6.8) using `move()` or copy+remove.
 - **`FsapiStore`** (Chromium with a granted handle): reads via `getFile()` at call time; writes via `createWritable()` (atomic on `close()` in Chromium) directly on the target handle; `watch` wraps `FileSystemObserver` when present. If `queryPermission()` is not `granted` at launch, the folder enters a **Reconnect folder** state (a button; `requestPermission()` needs a user gesture) and does not sync until granted.
 
@@ -208,7 +215,7 @@ Both stores report `{size, mtime}` after every write; the engine records it as `
 
 ### 6.6 Change detection
 
-Per folder, a **scan** lists the store, compares each path's `(size, mtime)` against the local `observed` record (never against the replicated `mtime`, which belongs to another device's clock and filesystem), and re-chunks only paths that differ or are new; missing paths become tombstones, except in a wiped store (below). A re-chunked path whose hash is unchanged only updates `observed` (no new version). A path with no `observed` record (first scan after folder add) is treated as new. Scans run: on folder add, on peer connect, when the tab becomes visible or focused, every 30 s while any peer is connected and the tab is visible, and on `watch` events (debounced 500 ms). A scan runs under a Web Lock per folder so two cannot overlap. Scans skip the built-in ignore list (`.DS_Store`, `Thumbs.db`, `desktop.ini`, `*.tmp`, `*.crdownload`, `*.part`, `.git/` contents, `node_modules/`), and skip files that are still growing (size changed between two stat calls 1 s apart).
+Per folder, a **scan** lists the store, compares each path's `(size, mtime)` against the local `observed` record (never against the replicated `mtime`, which belongs to another device's clock and filesystem), and re-chunks only paths that differ or are new; missing paths become tombstones, except in a wiped store (below). A re-chunked path whose hash is unchanged only updates `observed` (no new version). A path with no `observed` record (first scan after folder add) is treated as new. Scans run: on folder add, on peer connect, when the tab becomes visible or focused, every 30 s while any peer is connected and the tab is visible, and on `watch` events (debounced 500 ms). A scan runs under a Web Lock per folder so two cannot overlap. Scans skip the built-in ignore list (`.DS_Store`, `Thumbs.db`, `desktop.ini`, `*.tmp`, `*.crdownload`, `*.part`, `.git/` contents, `node_modules/`), and skip files that are still growing (size changed between two stat calls 1 s apart). What a scan has hashed is saved after every 200 changes, and before the next file once 256 MiB have been hashed since the last save, so that a killed tab does not start over. (Amended 2027-01-01.)
 
 **Wiped store** (added 2026-12-31). Cleared browser storage or an unmounted folder must not delete the folder everywhere. If at least 3 live files are missing, and no file is left except ones the applier has written since (by `contentSeq`), nothing is changed and the folder pauses with `attention: 'emptied'`. Only files count, as writing one file brings its parent dirs back. The pause is stored and survives restarts; it ends when the user confirms the deletes, or by itself when fewer than 3 files are missing. The price is a question to a user who deletes everything on purpose.
 
@@ -232,8 +239,7 @@ Control frames are JSON objects `{ t: <type>, id: <nanoid>, ...payload }` serial
 |---|---|---|
 | `HELLO` | both, on connect and when the shared folders change | `{protocol: 2, folders: [{folderId, epoch, headSeq}]}` — only folders the **receiving** device is an active member of, so it learns no other folder ids; the intersection is what syncs |
 | `FOLDER_OFFER` | member → invitee | `{folder: {folderId, name, nameUpdatedAt, nameUpdatedBy, members, createdBy, createdAt}}` |
-| `FOLDER_ACCEPT` / `FOLDER_DECLINE` | invitee → member | `{folderId}`; honoured, but **not sent**: the invitee's `FOLDER_META` says the same, and a late decline could cancel a newer invitation |
-| `FOLDER_META` | both | `{folder}` as in `FOLDER_OFFER` — merged per §4; sent on connect and after each change |
+| `FOLDER_META` | both | `{folder}` as in `FOLDER_OFFER` — merged per §4; sent on connect and after each change. An invited device accepts or declines with it, by its own record |
 | `INDEX_REQ` | both, per folder | `{folderId, epoch, sinceSeq}` |
 | `INDEX` | both | `{folderId, epoch, fromSeq, toSeq, headSeq, entries: Entry[]}` — a contiguous range of the sender's journal; batches cut at ≈ 48 KiB of JSON (chunk lists make entries large); live changes are sent the same way with `fromSeq = previous toSeq + 1` |
 | `CHUNK_REQ` | downloader | `{requestId, folderId, hash, size}` |
@@ -243,7 +249,7 @@ Control frames are JSON objects `{ t: <type>, id: <nanoid>, ...payload }` serial
 | `SYNCED` | both | `{folderId, epoch, withSeq}` — "I have applied everything of yours up to `withSeq`" |
 | `PING`/`PONG` | both | `{t}` every 20 s; no `PONG` in 15 s → tear down and reconnect |
 
-(Table amended 2026-12-31: `epoch`, `HELLO`, the folder frames. Control frames carry no `id`. `requestId`s count up from 1 and stay below 2^31; the speed test's stream ids have the top bit set, as both share one reassembler.)
+(Table amended 2026-12-31: `epoch`, `HELLO`, the folder frames; 2027-01-01: no `FOLDER_ACCEPT` and `FOLDER_DECLINE`, as a late decline could cancel a newer invitation. Control frames carry no `id`. `requestId`s count up from 1 and stay below 2^31; the speed test's stream ids have the top bit set, as both share one reassembler.)
 
 Rules that make this correct regardless of timing:
 1. **Pull only.** Bytes move only in answer to a `CHUNK_REQ`. Nobody pushes file data.
@@ -253,7 +259,7 @@ Rules that make this correct regardless of timing:
 5. **Idempotence.** Receiving an entry whose vv is dominated by or equal to the local one is a no-op. Receiving a chunk already present is a no-op. Replaying any frame is safe.
 6. **Completion is observed, not assumed.** A folder is *up to date with peer P* when: our cursor for P equals P's advertised `headSeq`, nothing from P is in `pending`, and P has sent `SYNCED` with `withSeq ≥` our `headSeq`. The UI shows "Up to date" only in that state. There is no end-of-session frame; the connection stays open and idle.
 7. **Resume.** Chunks land in the CAS as they verify; `pending` survives reloads; a reconnect re-requests only missing chunks. Partial files are never visible in a store.
-8. **Version check.** A `HELLO` with a different `protocol` ends the connection with a visible "update the app on <device>" message.
+8. **Version check.** A `HELLO` with a different `protocol` ends the connection with a visible "update the app on <device>" message. Any frame that is refused ends the engine's session on that link; the peer's `problem` in the folder status says so until a link works again. (Amended 2027-01-01.)
 9. **Contiguous cursors.** A receiver accepts an `INDEX` batch only if `fromSeq === cursor + 1`; it then writes the entries (to `pending` or applies them) in one IndexedDB transaction together with `cursor = toSeq`. Any other `fromSeq` (a live frame arriving mid catch-up, a batch lost to a reconnect) is discarded and answered with a fresh `INDEX_REQ {sinceSeq: cursor}`. Gaps are therefore impossible.
 10. **Authorisation.** Every folder-scoped frame is honoured only if the sending device is a member of that folder with `acceptedAt` set (for `FOLDER_OFFER`, only if the sender is a member and we are listed as invited). Who may change what in the metadata: §4.
 

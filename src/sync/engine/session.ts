@@ -17,10 +17,7 @@ const MAX_AHEAD_MS = 24 * 60 * 60 * 1000;
 const MAX_HELD = 1000;
 
 type Claim = { epoch: string; headSeq: number };
-export type SharingFrame = Extract<
-  EngineFrame,
-  { t: "FOLDER_OFFER" | "FOLDER_META" | "FOLDER_ACCEPT" | "FOLDER_DECLINE" }
->;
+export type SharingFrame = Extract<EngineFrame, { t: "FOLDER_OFFER" | "FOLDER_META" }>;
 type IndexReq = Extract<EngineFrame, { t: "INDEX_REQ" }>;
 type Synced = Extract<EngineFrame, { t: "SYNCED" }>;
 /** Void once the runner or the peer's membership is another. */
@@ -41,8 +38,7 @@ export interface SessionHost {
   sessionClosed(session: PeerSession): void;
 }
 
-const isSharing = (f: EngineFrame): f is SharingFrame =>
-  f.t === "FOLDER_OFFER" || f.t === "FOLDER_META" || f.t === "FOLDER_ACCEPT" || f.t === "FOLDER_DECLINE";
+const isSharing = (f: EngineFrame): f is SharingFrame => f.t === "FOLDER_OFFER" || f.t === "FOLDER_META";
 
 /** Whether `deviceId` is made from `publicKey`, written in the one way that every device writes it. */
 export async function isKeyOf(deviceId: DeviceId, publicKey: string): Promise<boolean> {
@@ -57,6 +53,8 @@ export async function isKeyOf(deviceId: DeviceId, publicKey: string): Promise<bo
 export class PeerSession {
   readonly link: PeerLink;
   closed = false;
+  /** Why this session, or the last one that did not work, ended. Gone once the peer's index has arrived on this link. */
+  problem: string | undefined;
   private readonly host: SessionHost;
   private readonly downloader: Downloader;
   private readonly uploader: Uploader;
@@ -75,6 +73,7 @@ export class PeerSession {
   constructor(link: PeerLink, host: SessionHost, previous?: PeerSession) {
     this.link = link;
     this.host = host;
+    this.problem = previous?.problem;
     const { peerId, channel } = link;
     this.downloader = new Downloader({
       link,
@@ -173,6 +172,7 @@ export class PeerSession {
   private fail(reason: string): void {
     if (this.closed) return;
     console.error(`[sync] ending the session with ${this.link.peerId}: ${reason}`);
+    this.problem = "sent something this version doesn't understand";
     this.close();
   }
 
@@ -201,12 +201,11 @@ export class PeerSession {
       this.claims = new Map(f.folders.map(({ folderId, epoch, headSeq }) => [folderId, { epoch, headSeq }]));
       return this.updateExchanges();
     }
-    if (f.t === "FOLDER_OFFER" || f.t === "FOLDER_META") {
+    if (isSharing(f)) {
       if (!(await this.hasRightKeys(f.folder))) return this.fail(`a key in its ${f.t} is not the member's`);
       if (!this.closed) await this.host.sharingFrame(this.link.peerId, f);
       return;
     }
-    if (f.t === "FOLDER_ACCEPT" || f.t === "FOLDER_DECLINE") return this.host.sharingFrame(this.link.peerId, f);
     if (f.t !== "INDEX_REQ" && f.t !== "INDEX" && f.t !== "SYNCED") return;
     const x = this.exchanges.get(f.folderId);
     if (!x) {
@@ -302,6 +301,7 @@ export class PeerSession {
       epoch,
       head: headSeq,
       since,
+      onComplete: () => (this.problem = undefined),
       onBroken: (error) => this.abort(error),
       onEnd: () => this.endExchange(folderId),
     });

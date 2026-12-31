@@ -496,6 +496,175 @@ describe("trouble with files", () => {
   });
 });
 
+describe("files that can't be written", () => {
+  /** Device 1 can't write bad.bin: how often it tries, and how much of the content it reads for that. */
+  async function unwritable() {
+    const { rig, F, stores, scan } = await syncedFolder(2, { "a.txt": "a" });
+    const error = new Error("no permission");
+    const real = stores[1].write.bind(stores[1]);
+    let tries = 0;
+    let broken = true;
+    vi.spyOn(stores[1], "write").mockImplementation(async (path, chunks, expected) => {
+      if (path !== "bad.bin") return real(path, chunks, expected);
+      tries++;
+      if (!broken) return real(path, chunks, expected);
+      for await (const chunk of chunks) void chunk;
+      throw error;
+    });
+    stores[0].userWrite("bad.bin", noise(MiB, 50));
+    await scan(0);
+    await rig.settle();
+    expect(tries).toBe(1);
+    const expectError = () =>
+      expect(status(rig, 1, F)).toMatchObject({
+        state: "attention", attention: "errors", errors: [{ path: "bad.bin", message: "no permission" }],
+      });
+    expectError();
+    return { rig, F, stores, scan, tries: () => tries, repair: () => (broken = false), expectError };
+  }
+
+  it("are not written again at every apply, but by itself after a minute", async () => {
+    const { rig, F, stores, scan, tries, repair, expectError } = await unwritable();
+    for (let i = 0; i < 5; i++) {
+      stores[0].userWrite(`other ${i}`, "x");
+      await scan(0);
+      await rig.settle();
+    }
+    expect(stores[1].files().has("other 4")).toBe(true);
+    expect(tries()).toBe(1);
+    expectError();
+    expect(status(rig, 0, F).state).toBe("syncing");
+    await rig.elapse(61_000);
+    await rig.settle();
+    expect(tries()).toBe(2);
+    expectError();
+    repair();
+    await rig.elapse(61_000);
+    await rig.settle();
+    expect(tries()).toBe(3);
+    rig.expectConverged(F);
+    allUpToDate(rig, F);
+  });
+
+  it("are retried after a minute although the clock was set back", async () => {
+    const { rig, F, repair } = await unwritable();
+    repair();
+    rig.devices[1].clockAhead = -3_600_000;
+    await rig.elapse(61_000);
+    await rig.settle();
+    rig.expectConverged(F);
+  });
+
+  it.each(["a scan the user asks for", "a new link", "a new version"])("are retried at once after %s", async (what) => {
+    const { rig, F, stores, scan, tries, repair } = await unwritable();
+    repair();
+    if (what === "a new link") rig.connect(0, 1);
+    else if (what === "a new version") {
+      stores[0].userWrite("bad.bin", "better");
+      await scan(0);
+    } else await scan(1);
+    await rig.settle();
+    expect(tries()).toBe(2);
+    rig.expectConverged(F);
+    allUpToDate(rig, F);
+  });
+
+  it("don't hide that the store was wiped", async () => {
+    const { rig, F, stores, scan } = await syncedFolder(2, { a: "1", b: "2", c: "3" });
+    stores[1].failOn.write = () => new Error("no permission");
+    stores[0].userWrite("a", "new");
+    await scan(0);
+    await rig.settle();
+    expect(status(rig, 1, F).attention).toBe("errors");
+    stores[1].wipe();
+    // No scan here, only an apply.
+    stores[0].userWrite("d", "4");
+    await scan(0);
+    await rig.settle();
+    expect(status(rig, 1, F).attention).toBe("emptied");
+    expect(stores[0].files().size).toBe(4);
+  });
+
+  it("don't hide a conflict", async () => {
+    const { rig, F, stores, scan } = await syncedFolder(2, { "a.txt": "1", "b.txt": "2" });
+    stores[1].failOn.write = (path) => (path.startsWith("a") ? new Error("no permission") : null);
+    stores[0].userWrite("a.txt", "theirs");
+    await scan(0);
+    await rig.settle();
+    stores[1].failOn = {};
+    await rig.elapse(10);
+    stores[1].userWrite("a.txt", "ours");
+    // The apply that this leads to finds the edit.
+    stores[0].userWrite("b.txt", "3");
+    await scan(0);
+    await rig.settle();
+    rig.expectConverged(F);
+    const texts = [...stores[0].files().keys()].map((p) => new TextDecoder().decode(stores[0].userRead(p)));
+    expect(texts.sort()).toEqual(["3", "ours", "theirs"]);
+    allUpToDate(rig, F);
+  });
+});
+
+describe("a case-insensitive disk", () => {
+  it.each([
+    ["a file", "a.txt", "A.txt"],
+    ["a folder", "Trip", "trip"],
+  ])("a peer that changes the case of %s changes it here too", async (_, from, to) => {
+    const { rig, F, stores, scan } = await syncedFolder(2, {
+      "a.txt": "text", "Trip/x.bin": noise(MiB, 51), "Trip/sub/y.txt": "y", "z.txt": "z",
+    });
+    for (const s of stores) s.caseInsensitive = true;
+    const before = new Set(stores[1].files().values());
+    const asked = requestedBy(rig, 1).length;
+    const elapsed = Date.now();
+    stores[0].userMove(from, to);
+    await scan(0);
+    await rig.settle();
+    expect(Date.now() - elapsed).toBeLessThan(30_000);
+    rig.expectConverged(F);
+    allUpToDate(rig, F);
+    const files = stores[1].files();
+    expect(files.has(to)).toBe(true);
+    expect(files.has(from)).toBe(false);
+    expect(new Set(files.values())).toEqual(before);
+    expect(requestedBy(rig, 1)).toHaveLength(asked);
+  });
+
+  it("the rename is finished at once although the new name came long before the delete of the old", async () => {
+    const { rig, F, stores, scan } = await syncedFolder(2, { "a.txt": "text", "b.txt": "b" });
+    stores[1].caseInsensitive = true;
+    stores[0].userWrite("A.txt", "text");
+    await scan(0);
+    await rig.settle();
+    expect(status(rig, 1, F)).toMatchObject({ attention: "errors", errors: [{ path: "A.txt" }] });
+    expect([...stores[1].files().keys()]).toEqual(["a.txt", "b.txt"]);
+    stores[0].userDelete("a.txt");
+    const at = Date.now();
+    await scan(0);
+    await rig.settle();
+    expect(Date.now() - at).toBeLessThan(30_000);
+    rig.expectConverged(F);
+    allUpToDate(rig, F);
+  });
+
+  it("a peer's other file whose name differs only by case never replaces ours", async () => {
+    const { rig, F, stores, scan } = await syncedFolder(2, { "a.txt": "ours" });
+    stores[1].caseInsensitive = true;
+    stores[0].userWrite("A.txt", "theirs");
+    await scan(0);
+    await rig.settle();
+    for (const wait of [0, 61_000]) {
+      await rig.elapse(wait);
+      await rig.settle();
+      expect(status(rig, 1, F)).toMatchObject({ attention: "errors", errors: [{ path: "A.txt" }] });
+      const text = (i: number, path: string) => new TextDecoder().decode(stores[i].userRead(path));
+      expect([...stores[1].files().keys()]).toEqual(["a.txt"]);
+      expect([text(1, "a.txt"), text(0, "a.txt"), text(0, "A.txt")]).toEqual(["ours", "ours", "theirs"]);
+      expect(stores[1].trashed).toEqual([]);
+    }
+  });
+});
+
 describe("status", () => {
   it("never says up to date while a change is unacknowledged", async () => {
     const { rig, F, stores } = await syncedFolder(2, { "a.txt": "a" }, { bytesPerMs: 500, latencyMs: 40 });
@@ -600,7 +769,7 @@ describe("hostile or broken peers", () => {
     expect(stores[2].files().has("b.txt")).toBe(true);
     expect(stores[0].files().has("b.txt")).toBe(false);
     expect(status(rig, 1, F).peers).toEqual([
-      { deviceId: rig.devices[0].id, state: "disconnected" },
+      { deviceId: rig.devices[0].id, state: "disconnected", problem: "sent something this version doesn't understand" },
       { deviceId: rig.devices[2].id, state: "up-to-date" },
     ]);
     // Not even valid frames count until there is a new link.
@@ -609,6 +778,28 @@ describe("hostile or broken peers", () => {
     await rig.settle();
     rig.expectConverged(F);
     allUpToDate(rig, F);
+    expect(status(rig, 1, F).peers.map((p) => p.problem)).toEqual([undefined, undefined]);
+    // An ordinary end of the link is no problem.
+    rig.disconnect(0, 1);
+    await rig.settle();
+    expect(status(rig, 1, F).peers[0]).toEqual({ deviceId: rig.devices[0].id, state: "disconnected" });
+  });
+
+  it("the reason stays through links that don't work", async () => {
+    quietErrors();
+    const { rig, F } = await sharedFolder(2);
+    const problems = new Set<string | undefined>();
+    // The other device's first frame on each link.
+    rig.onSend = (from, _, what) => {
+      if (from === 1 && what !== "chunk" && what.t === "HELLO") rig.inject(0, 1, { t: "HELLO", protocol: 3, folders: [] });
+    };
+    rig.connect(0, 1);
+    await rig.settle();
+    rig.devices[1].engine.subscribe(() => problems.add(status(rig, 1, F).peers[0].problem));
+    rig.connect(0, 1);
+    await rig.settle();
+    expect(status(rig, 1, F).peers[0]).toMatchObject({ state: "disconnected", problem: expect.any(String) });
+    expect(problems.has(undefined)).toBe(false);
   });
 
   it("an entry with a version of ours that we never issued is refused", async () => {
@@ -754,6 +945,7 @@ describe("folders", () => {
     const { engine } = rig.devices[0];
     expect(engine.onFrame("x", { t: "SPEED_READY" })).toBe(false);
     expect(engine.onFrame("x", { t: "toString" })).toBe(false);
+    expect(engine.onFrame("x", { t: "FOLDER_ACCEPT", folderId: "f".repeat(22) })).toBe(false);
     expect(engine.onFrame("x", { t: "HELLO" })).toBe(true);
     expect(engine.onChunk("x", 1, new Uint8Array(1))).toBe(false);
     await expect(engine.scan("nope")).rejects.toThrow("unknown folder");
@@ -1042,6 +1234,47 @@ describe("review findings", () => {
     expect(opened).toEqual([G, F]);
     rig.expectConverged(F);
     allUpToDate(rig, F);
+  });
+
+  it.each(["stopping", "leaving"])("%s ends a long write at the next chunk", async (how) => {
+    const { rig, F, stores } = await syncedFolder(2, { "a.txt": "a" });
+    const b = rig.devices[1];
+    stores[0].userWrite("big.bin", noise(8 * MiB, 52));
+    let reads = 0;
+    let ended: Promise<void> | undefined;
+    const { get } = b.cache;
+    vi.spyOn(b.cache, "get").mockImplementation(async (h) => {
+      if (++reads === 3) {
+        ended = how === "stopping" ? b.engine.stop() : b.engine.leaveFolder(F);
+        // It does not wait for the write itself.
+        if (how === "leaving") await ended;
+      }
+      return get.call(b.cache, h);
+    });
+    await rig.run(rig.devices[0].engine.scan(F));
+    await rig.until(() => ended !== undefined);
+    await rig.run(ended!);
+    await rig.settle();
+    expect(reads).toBe(3);
+    expect(stores[1].files().has("big.bin")).toBe(false);
+  });
+
+  it("a file that was written completely is journaled although the folder is being stopped", async () => {
+    const { rig, F, stores } = await syncedFolder(2, { "a.txt": "a" });
+    const b = rig.devices[1];
+    const write = stores[1].write.bind(stores[1]);
+    let stopped: Promise<void> | undefined;
+    vi.spyOn(stores[1], "write").mockImplementation(async (...args) => {
+      const observed = await write(...args);
+      stopped = b.engine.stop();
+      return observed;
+    });
+    stores[0].userWrite("b.txt", "b");
+    await rig.run(rig.devices[0].engine.scan(F));
+    await rig.until(() => stopped !== undefined);
+    await rig.run(stopped!);
+    expect((await rig.run(b.db.getRow(F, "b.txt")))?.entry.deleted).toBe(false);
+    expect(await rig.run(b.db.listPending(F))).toEqual([]);
   });
 
   /** `sharedFolder(2, o)`, counting the applies of device 1: each lists the pending rows twice. */

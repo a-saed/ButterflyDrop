@@ -70,8 +70,6 @@ const frames: EngineFrame[] = [
   { t: "HELLO", protocol: 2, folders: [helloFolder] },
   { t: "FOLDER_OFFER", folder: shared() },
   { t: "FOLDER_META", folder: shared() },
-  { t: "FOLDER_ACCEPT", folderId: FOLDER },
-  { t: "FOLDER_DECLINE", folderId: FOLDER },
   { t: "INDEX_REQ", folderId: FOLDER, epoch: EPOCH, sinceSeq: 0 },
   index() as EngineFrame,
   { t: "CHUNK_REQ", requestId: 1, folderId: FOLDER, hash: H, size: MiB },
@@ -144,7 +142,7 @@ describe("parseFrame", () => {
 
   it("accepts counts exactly at the limits", () => {
     for (const frame of [
-      offer({ members: many(64, (i) => member({ deviceId: id(i) })) }),
+      offer({ members: many(1024, (i) => member({ deviceId: id(i) })) }),
       withEntry(file({ vv: Object.fromEntries(many(1024, (i) => [id(i), 0])) })),
       index({ entries: many(5000, (i) => dir({ path: `d${i}` })), toSeq: 5000, headSeq: 5000 }),
       hello(many(10_000, (i) => ({ ...helloFolder, folderId: id(i) }))),
@@ -161,8 +159,8 @@ describe("parseFrame", () => {
     ["HELLO without folders", () => hello(undefined)],
     ["HELLO with a duplicate folder", () => hello([helloFolder, helloFolder])],
     ["HELLO with too many folders", () => hello(many(10_001, (i) => ({ ...helloFolder, folderId: id(i) })))],
-    ["a short folder id", () => ({ t: "FOLDER_ACCEPT", folderId: "f" })],
-    ["a folder id with a colon", () => ({ t: "FOLDER_DECLINE", folderId: `${"f".repeat(21)}:` })],
+    ["a short folder id", () => ({ t: "INDEX_REQ", folderId: "f", epoch: EPOCH, sinceSeq: 0 })],
+    ["a folder id with a colon", () => ({ t: "INDEX_REQ", folderId: `${"f".repeat(21)}:`, epoch: EPOCH, sinceSeq: 0 })],
     ["an empty epoch", () => index({ epoch: "" })],
     ["a negative sinceSeq", () => ({ t: "INDEX_REQ", folderId: FOLDER, epoch: EPOCH, sinceSeq: -1 })],
     ["an unsafe withSeq", () => ({ t: "SYNCED", folderId: FOLDER, epoch: EPOCH, withSeq: 2 ** 53 })],
@@ -199,7 +197,7 @@ describe("parseFrame", () => {
     ["a negative vv component", () => withEntry(file({ vv: { [A]: -1 } }))],
     ["too many vv components", () => withEntry(file({ vv: Object.fromEntries(many(1025, (i) => [id(i), 0])) }))],
     ["a bad modifiedBy", () => withEntry(file({ modifiedBy: "me" }))],
-    ["an over-long member list", () => offer({ members: many(65, (i) => member({ deviceId: id(i) })) })],
+    ["an over-long member list", () => offer({ members: many(1025, (i) => member({ deviceId: id(i) })) })],
     ["a duplicate member", () => offer({ members: [member(), member()] })],
     ["an empty folder name", () => offer({ name: "" })],
     ["an over-long member name", () => offer({ members: [member({ name: "n".repeat(101) })] })],

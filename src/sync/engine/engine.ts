@@ -20,8 +20,6 @@ const FRAME_TYPES: Record<EngineFrame["t"], true> = {
   HELLO: true,
   FOLDER_OFFER: true,
   FOLDER_META: true,
-  FOLDER_ACCEPT: true,
-  FOLDER_DECLINE: true,
   INDEX_REQ: true,
   INDEX: true,
   CHUNK_REQ: true,
@@ -41,6 +39,7 @@ export interface EngineOptions {
   self: () => { name: string; publicKey: string };
   db: FolderDb;
   cache: ChunkCache;
+  /** Resolves only after files that a crash left half-written are repaired; see `LocalStore`. */
   openStore: (folderId: string) => Promise<LocalStore>;
   now?: () => number;
   settle?: (ms: number) => Promise<void>;
@@ -262,13 +261,16 @@ export class SyncEngine {
     return this.sharing.leave(folderId);
   }
 
-  /** Looks for changes in the folder. If that fails, the folder's status says so. */
+  /**
+   * Looks for changes in the folder, and tries again to write what could not be written. If the scan fails, the
+   * folder's status says so.
+   */
   async scan(folderId: string): Promise<void> {
     if (this.notStarted.has(folderId)) {
       await this.reloadFolders();
       if (this.notStarted.has(folderId)) return;
     }
-    await this.runner(folderId).scan();
+    await this.runner(folderId).scan(true);
   }
 
   /** The files missing from a folder in attention "emptied" were deleted on purpose. */
@@ -420,6 +422,7 @@ export class SyncEngine {
       changed: () => this.changed(),
       opened: () => this.announce(),
       storageFailed: () => this.pauseRequests(),
+      problemWith: (peerId) => this.sessions.get(peerId)?.problem,
       storagePaused: () => this.storageTimer !== undefined,
     });
     this.runners.set(record.folderId, runner);

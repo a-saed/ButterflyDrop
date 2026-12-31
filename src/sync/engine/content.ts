@@ -108,7 +108,7 @@ export class ChunkSource {
     const out: ChunkRef[] = [];
     for (const ref of uniqueChunks(chunks)) {
       if (await this.d.cache.has(ref.hash)) continue;
-      if ((await this.d.db.findChunk(this.folderId, ref.hash)).length === 0) out.push(ref);
+      if (!(await this.d.db.hasChunk(this.folderId, ref.hash))) out.push(ref);
     }
     return out;
   }

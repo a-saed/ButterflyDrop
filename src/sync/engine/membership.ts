@@ -1,5 +1,5 @@
 import { canonicalJson } from "../core/canonical";
-import { MAX_MEMBERS, MAX_TIME, type SharedFolder } from "./protocol";
+import { MAX_MEMBER_RECORDS, MAX_TIME, type SharedFolder } from "./protocol";
 import type { DeviceId, Member } from "./types";
 
 type Rank = (string | number)[];
@@ -90,7 +90,7 @@ export function hear(mine: SharedFolder, theirs: SharedFolder, { me, now, from, 
   };
 
   const members: Member[] = [];
-  let room = MAX_MEMBERS - mine.members.length;
+  let room = MAX_MEMBER_RECORDS - mine.members.length;
   for (const said of theirs.members) {
     const held = findMember(mine, said.deviceId);
     const taken = counts(held, said);

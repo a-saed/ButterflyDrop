@@ -9,6 +9,7 @@ import { conflictPath } from "./paths";
 import { scanFolder, type ScanResult } from "./scanner";
 import type { ChunkRef, Entry, Vv } from "./types";
 import { compareVv } from "./versions";
+import { WriteFailures } from "./writeFailures";
 
 const F = "folder-1";
 const opened: FolderDb[] = [];
@@ -77,7 +78,7 @@ interface Device {
   /** As the engine does it, but a folder that looks emptied is confirmed if files really are gone. */
   scan(): Promise<ScanResult>;
   scanOnce(): Promise<ScanResult>;
-  apply(): Promise<ApplyResult>;
+  apply(over?: Partial<ApplyDeps>): Promise<ApplyResult>;
   write(path: string, content: string | Uint8Array): void;
   entry(path: string): Promise<Entry | undefined>;
   offer(from: string, ...entries: Entry[]): Promise<void>;
@@ -131,7 +132,7 @@ async function device(id: string, start = 1_000_000): Promise<Device> {
       expect(live.filter((r) => !files.has(r.entry.path)).length).toBeGreaterThanOrEqual(3);
       return scanFolder(F, { ...deps, allowEmpty: true });
     },
-    apply: () => applyPending(F, deps),
+    apply: (over) => applyPending(F, { ...deps, ...over }),
     write: (path, content) => {
       clock.now += 1;
       store.userWrite(path, content);
@@ -475,6 +476,46 @@ describe("applyPending: files", () => {
     d.store.failOn = {};
     expect((await d.apply()).applied).toBe(1);
     expect(await d.db.listPending(F)).toEqual([]);
+  });
+
+  it("what lately failed is not tried again for a minute, unless it is another version", async () => {
+    const d = await device("me");
+    d.write("old", "x");
+    await d.scan();
+    const writeFailures = new WriteFailures(() => d.clock.now, () => {});
+    const apply = () => d.apply({ writeFailures });
+    const old = (await d.entry("old"))!;
+    const gone: Entry = { ...old, deleted: true, deletedAt: 1, hash: null, chunks: [], size: 0, vv: { ...old.vv, peer: 1 } };
+    const same = await file("new", "1", { peer: 2 });
+    await cached(d, "1", "2");
+    await d.offer("peer", gone, same, { ...same, path: "dir", kind: "dir", size: 0, hash: null, chunks: [] });
+    await d.db.resetCursor(F, "other", "e");
+    await d.db.receive(F, "other", "e", 1, 1, [same]);
+    const fail = (name: "trash" | "mkdir" | "write") => vi.spyOn(d.store, name).mockRejectedValue(new Error(`no ${name}`));
+    const calls = [fail("trash"), fail("mkdir"), fail("write")];
+    const counts = () => calls.map((c) => c.mock.calls.length);
+    const errors = async () => (await d.db.listPending(F)).map((r) => `${r.entry.path}: ${r.error}`);
+    try {
+      expect(await apply()).toMatchObject({ applied: 0, rescan: false });
+      expect(counts()).toEqual([1, 1, 1]);
+      const expected = ["new: no write", "dir: no mkdir", "new: no write", "old: no trash"];
+      expect(await errors()).toEqual(expected);
+      d.clock.now += 59_000;
+      await apply();
+      expect(counts()).toEqual([1, 1, 1]);
+      expect(await errors()).toEqual(expected);
+      await d.offer("peer", await file("new", "2", { peer: 3 }));
+      await apply();
+      expect(counts()).toEqual([1, 1, 2]);
+      d.clock.now += 2000;
+      await apply();
+      expect(counts()).toEqual([2, 2, 3]);
+      // An edit of the user's is noticed at once all the same.
+      d.write("old", "edited");
+      expect((await apply()).rescan).toBe(true);
+    } finally {
+      writeFailures.clear();
+    }
   });
 
   it("the same path from several peers ends at the newest version", async () => {

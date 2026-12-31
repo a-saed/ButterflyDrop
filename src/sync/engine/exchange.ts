@@ -19,6 +19,8 @@ export interface ExchangeOptions {
   epoch: string;
   head: number;
   since: number;
+  /** We have all of the peer's journal that we know of. Called again after more has come. */
+  onComplete: () => void;
   /** The index could not be read, so the peer would miss changes. */
   onBroken: (error: unknown) => void;
   /** Must close and detach this exchange. */
@@ -73,6 +75,7 @@ export class Exchange {
   start(): void {
     if (this.closed || this.received !== null) return;
     this.received = this.o.since;
+    if (this.indexComplete) this.o.onComplete();
     this.request();
   }
 
@@ -90,6 +93,7 @@ export class Exchange {
     this.received = toSeq;
     this.head = Math.max(this.head, f.headSeq);
     this.settled = false;
+    if (this.indexComplete) this.o.onComplete();
     this.runner.indexReceived(entries.length);
   }
 

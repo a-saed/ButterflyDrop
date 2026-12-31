@@ -8,6 +8,7 @@ const encoder = new TextEncoder();
 /** Kept, as nobody changes `data` in place. */
 const hashOf = (node: Extract<Node, { kind: "file" }>) =>
   (node.sha256 ??= createHash("sha256").update(node.data).digest("hex"));
+const foldCase = (path: string) => path.toUpperCase();
 const sizeOf = (node: Node) => (node.kind === "file" ? node.data.length : 0);
 
 function ancestors(path: string): string[] {
@@ -28,6 +29,8 @@ function concat(parts: Uint8Array[]): Uint8Array {
 export class MemoryStore implements LocalStore {
   trashed: string[] = [];
   private readonly trashedHashes = new Set<string>();
+  /** As on most disks of Macs and PCs: two names that differ only by case can't both exist. */
+  caseInsensitive = false;
   failOn: { write?: (path: string) => Error | null; read?: (path: string) => Error | null } = {};
   private readonly nodes = new Map<string, Node>();
   // Outlives deletion, so a recreated path never repeats an earlier mtime.
@@ -108,16 +111,24 @@ export class MemoryStore implements LocalStore {
   userMove(from: string, to: string): void {
     if (!this.nodes.has(from)) throw new NotFoundError(from);
     if (this.nodes.has(to) || to.startsWith(`${from}/`)) throw new Error(`can't move ${from} to ${to}`);
-    this.checkParents(to);
+    const before = [...this.nodes];
+    const moved = [from, ...this.below(from)].sort().map((path) => [path, this.nodes.get(path)!] as const);
+    // First, as the new name may be the old one in another case.
+    this.userDelete(from);
+    try {
+      this.checkParents(to);
+    } catch (error) {
+      this.nodes.clear();
+      for (const [path, node] of before) this.nodes.set(path, node);
+      throw error;
+    }
     const parent = ancestors(to).at(-1);
     if (parent !== undefined) this.makeDirs(parent);
-    for (const path of [from, ...this.below(from)].sort()) {
-      const node = this.nodes.get(path)!;
+    for (const [path, node] of moved) {
       const target = to + path.slice(from.length);
       if (node.kind === "dir") this.makeDirs(target);
       else this.put(target, node.data);
     }
-    this.userDelete(from);
   }
 
   userRead(path: string): Uint8Array {
@@ -140,12 +151,12 @@ export class MemoryStore implements LocalStore {
     };
   }
 
-  /** path → sha-256 hex of the content; dirs → "dir". */
   /** By SHA-256. */
   isInTrash(hash: string): boolean {
     return this.trashedHashes.has(hash);
   }
 
+  /** path → sha-256 hex of the content; dirs → "dir". */
   files(): Map<string, string> {
     return new Map([...this.nodes].map(([path, node]) => [path, node.kind === "dir" ? "dir" : hashOf(node)]));
   }
@@ -162,13 +173,22 @@ export class MemoryStore implements LocalStore {
     return [...this.nodes.keys()].filter((p) => p.startsWith(`${path}/`));
   }
 
-  /** Throws unless every existing part of `path` allows a dir there. */
+  /** Throws if a parent of `path` is a file, or if `path` or a parent exists under a name in another case. */
   private checkParents(path: string): void {
     if (path.split("/").some((s) => s === "" || s === "." || s === "..")) {
       throw new Error(`invalid path: ${path}`);
     }
     for (const dir of ancestors(path)) {
       if (this.nodes.get(dir)?.kind === "file") throw new Error(`not a directory: ${dir}`);
+    }
+    if (this.caseInsensitive) this.checkNames([...ancestors(path), path]);
+  }
+
+  private checkNames(paths: string[]): void {
+    const stored = new Map([...this.nodes.keys()].map((p) => [foldCase(p), p]));
+    for (const path of paths) {
+      const name = stored.get(foldCase(path));
+      if (name !== undefined && name !== path) throw new Error(`${path} exists as ${name}`);
     }
   }
 

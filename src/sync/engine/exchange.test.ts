@@ -26,6 +26,7 @@ it("the pump never misses a commit, whichever of its steps the commit falls in",
       onBroken: (error) => {
         throw error;
       },
+      onComplete: () => {},
       onEnd: () => {},
     });
     x.serveAfter(0);

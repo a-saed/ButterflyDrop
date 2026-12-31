@@ -43,6 +43,8 @@ export interface FolderDb {
   getCursor(id: string, peerId: DeviceId): Promise<Cursor>;
   resetCursor(id: string, peerId: DeviceId, epoch: string): Promise<void>;
   setAck(id: string, peerId: DeviceId, epoch: string, seq: number): Promise<void>;
+  /** Whether a live file has the chunk by the index. */
+  hasChunk(id: string, hash: Hash): Promise<boolean>;
   findChunk(id: string, hash: Hash): Promise<{ path: string; offset: number; size: number }[]>;
   pruneTombstones(id: string, me: DeviceId, now: number): Promise<number>;
   close(): void;
@@ -54,6 +56,9 @@ type StoredCursor = Cursor & { folderId: string; peerId: DeviceId };
 
 const STORES = ["folders", "entries", "pending", "cursors"] as const;
 type StoreName = (typeof STORES)[number];
+
+/** How many chunks `findChunk` remembers the places of, over all files. */
+const MAX_PLACES = 200_000;
 
 const TOMBSTONE_TTL = 90 * 24 * 60 * 60 * 1000;
 
@@ -109,6 +114,61 @@ async function removePending(tx: IDBTransaction, row: PendingRow): Promise<void>
   if (await samePending(tx, row)) tx.objectStore("pending").delete([row.folderId, row.peerId, row.entry.path]);
 }
 
+type Place = { offset: number; size: number };
+
+/**
+ * Where the chunks are in the files looked at last. Reading a row clones its whole chunk list, which takes too long
+ * to do for every chunk of a large file.
+ */
+class ChunkPlaces {
+  /** By folder and path, least recently used first. */
+  private readonly files = new Map<string, { epoch: string; localSeq: number; places: Map<Hash, Place[]> }>();
+  private count = 0;
+
+  /**
+   * In the file at `path`, which must exist in the folder's index of `epoch`. What is remembered counts only while the
+   * path still has the same localSeq: every new version gets another, also from another connection to the database.
+   */
+  async find(tx: IDBTransaction, epoch: string, [id, path]: [string, string], hash: Hash): Promise<Place[]> {
+    const entries = tx.objectStore("entries");
+    const key = JSON.stringify([id, path]);
+    const known = this.files.get(key);
+    if (known?.epoch === epoch) {
+      const at = (await req(entries.index("bySeq").getKey([id, known.localSeq]))) as string[] | undefined;
+      if (at?.[1] === path) {
+        if (this.files.get(key) === known) {
+          this.files.delete(key);
+          this.files.set(key, known);
+        }
+        return known.places.get(hash) ?? [];
+      }
+    }
+    const row = (await req(entries.get([id, path]))) as StoredRow;
+    const places = new Map<Hash, Place[]>();
+    let offset = 0;
+    for (const { hash: h, size } of row.entry.chunks) {
+      const place = { offset, size };
+      const same = places.get(h);
+      if (same) same.push(place);
+      else places.set(h, [place]);
+      offset += size;
+    }
+    this.forget(key);
+    this.files.set(key, { epoch, localSeq: row.localSeq, places });
+    this.count += places.size;
+    for (const oldest of this.files.keys()) {
+      if (this.count <= MAX_PLACES || oldest === key) break;
+      this.forget(oldest);
+    }
+    return places.get(hash) ?? [];
+  }
+
+  private forget(key: string): void {
+    this.count -= this.files.get(key)?.places.size ?? 0;
+    this.files.delete(key);
+  }
+}
+
 function createStores(db: IDBDatabase): void {
   db.createObjectStore("folders", { keyPath: "folderId" });
   const entries = db.createObjectStore("entries", { keyPath: ["folderId", "path"] });
@@ -133,6 +193,7 @@ function openDatabase(name: string): Promise<IDBDatabase> {
 
 export async function openFolderDb(name = "butterfly-sync-folders"): Promise<FolderDb> {
   const db = await openDatabase(name);
+  const places = new ChunkPlaces();
 
   /**
    * Resolves only once the transaction commits. `body` must await nothing but IndexedDB requests.
@@ -313,20 +374,25 @@ export async function openFolderDb(name = "butterfly-sync-folders"): Promise<Fol
         writeCursor(tx, id, peerId, { ...cursor, ackEpoch: epoch, ackedUpTo });
       }),
 
-    findChunk: async (id, hash) => {
-      const rows = await transact("readonly", ["entries"], (tx) =>
-        req(tx.objectStore("entries").index("byChunk").getAll(chunkKey(id, hash))),
-      );
-      return (rows as StoredRow[]).flatMap(({ path, entry }) => {
+    hasChunk: (id, hash) =>
+      transact("readonly", ["entries"], async (tx) => {
+        const key = await req(tx.objectStore("entries").index("byChunk").getKey(chunkKey(id, hash)));
+        return key !== undefined;
+      }),
+
+    findChunk: (id, hash) =>
+      transact("readonly", ["folders", "entries"], async (tx) => {
+        const keys = (await req(
+          tx.objectStore("entries").index("byChunk").getAllKeys(chunkKey(id, hash)),
+        )) as [string, string][];
+        if (!keys.length) return [];
+        const folder = (await req(tx.objectStore("folders").get(id))) as FolderRecord | undefined;
         const found: { path: string; offset: number; size: number }[] = [];
-        let offset = 0;
-        for (const chunk of entry.chunks) {
-          if (chunk.hash === hash) found.push({ path, offset, size: chunk.size });
-          offset += chunk.size;
+        for (const key of keys) {
+          for (const place of await places.find(tx, folder?.epoch ?? "", key, hash)) found.push({ path: key[1], ...place });
         }
         return found;
-      });
-    },
+      }),
 
     pruneTombstones: (id, me, now) =>
       transact("durable", ["folders", "entries", "cursors"], async (tx) => {
