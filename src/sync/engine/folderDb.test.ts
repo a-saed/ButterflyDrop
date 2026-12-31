@@ -489,11 +489,13 @@ describe("lifetime", () => {
     await db.resetCursor(F, "p", "r1");
     await db.receive(F, "p", "r1", 1, 1, [entry("b")]);
     await db.setAck(F, "p", "e1", 1);
+    await db.updateFolder(F, (f) => ({ ...f!, emptied: true }));
 
     await db.deleteFolderData(F);
 
     const record = (await db.getFolder(F))!;
     expect(record).toMatchObject({ name: "Photos", headSeq: 0, scannedSeq: 0, lastStamp: 42 });
+    expect(record.emptied).toBeUndefined();
     expect(record.epoch).not.toBe("e1");
     expect(record.epoch).not.toBe("");
     expect(record.epoch).toMatch(/^[A-Za-z0-9_-]{22}$/);

@@ -23,7 +23,7 @@ export interface ScanResult {
 
 const SETTLE_MS = 1000;
 const BATCH = 200;
-const EMPTIED_MIN_FILES = 3;
+export const EMPTIED_MIN_FILES = 3;
 
 type Item = { path: string; kind: "file" | "dir" } & Observed;
 /** `path` is normalised; `raw` is the name as the store lists it. */
@@ -111,6 +111,13 @@ function looksEmptied(listed: Map<string, Listed>, rows: Map<string, LocalRow>, 
     (r) => isLiveFile(r) && listed.get(r.entry.path)?.kind !== "file" && r.contentSeq < oldest,
   );
   return lost.length >= EMPTIED_MIN_FILES;
+}
+
+/** How many of the index's live files the store does not list. */
+export async function countMissingFiles(folderId: string, d: Pick<ScanDeps, "db" | "store">): Promise<number> {
+  const rows = await d.db.allRows(folderId);
+  const listed = await listStore(d.store, []);
+  return [...rows.values()].filter((r) => isLiveFile(r) && listed.get(r.entry.path)?.kind !== "file").length;
 }
 
 /** The caller holds the folder's lane. */

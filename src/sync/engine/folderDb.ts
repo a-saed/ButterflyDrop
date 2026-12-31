@@ -202,7 +202,9 @@ export async function openFolderDb(name = "butterfly-sync-folders"): Promise<Fol
         tx.objectStore("cursors").delete(under(id));
         const folders = tx.objectStore("folders");
         const folder = (await req(folders.get(id))) as FolderRecord | undefined;
-        if (folder) folders.put({ ...folder, headSeq: 0, scannedSeq: 0, epoch: randomB64url(16) });
+        if (!folder) return;
+        delete folder.emptied;
+        folders.put({ ...folder, headSeq: 0, scannedSeq: 0, epoch: randomB64url(16) });
       }),
 
     getRow: async (id, path) => {

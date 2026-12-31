@@ -30,7 +30,7 @@ type ChunkReq = Extract<EngineFrame, { t: "CHUNK_REQ" }>;
  * Runs `send`; false if the link is gone. If it throws on an open channel, the peer misses something it
  * counts on, so the channel is closed: only a new link puts that right.
  */
-function trySend({ channel }: PeerLink, send: () => void): boolean {
+export function trySend({ channel }: PeerLink, send: () => void): boolean {
   if (channel.readyState !== "open") return false;
   try {
     send();
@@ -65,7 +65,7 @@ interface DownloaderOptions {
   cache: ChunkCache;
   now: () => number;
   /** A chunk was saved in the cache. */
-  onChunk: () => void;
+  onChunk: (ref: ChunkRef) => void;
   /** `want` skips the chunk for this folder for FAILURE_MEMORY_MS. */
   onFailed: (folderId: string, hash: Hash, reason: ChunkFailure) => void;
   onStuck: () => void;
@@ -188,7 +188,7 @@ export class Downloader {
     if (this.closed) return;
     this.forget(ref.hash);
     this.release(requestId);
-    notify(this.o.onChunk);
+    notify(() => this.o.onChunk(ref));
   }
 
   private fail(requestId: number, { folderId, ref }: Request, reason: ChunkFailure): void {

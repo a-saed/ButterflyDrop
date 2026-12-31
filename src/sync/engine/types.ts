@@ -62,6 +62,8 @@ export interface FolderRecord {
   lastStamp: number;
   scannedSeq: number;
   status: "offered" | "active" | "left";
+  /** The store looked wiped, so the folder is paused until the user confirms or the files are back. Never sent to peers. */
+  emptied?: boolean;
   offeredBy?: DeviceId;
 }
 

@@ -1,0 +1,299 @@
+import { randomB64url } from "../core/encoding";
+import type { FolderDb } from "./folderDb";
+import { FolderRunner, type FolderStatus } from "./folderRunner";
+import { Lane } from "./lane";
+import { isActiveMember } from "./membership";
+import type { EngineFrame } from "./protocol";
+import { PeerSession } from "./session";
+import type { ChunkCache, LocalStore } from "./store";
+import type { PeerLink } from "./transfer";
+import type { DeviceId, Hash } from "./types";
+
+export type { FolderStatus } from "./folderRunner";
+
+const SNAPSHOT_MS = 250;
+/** After a chunk could not be saved, for example on a full disk. */
+const STORAGE_PAUSE_MS = 60_000;
+const MAX_NAME = 100;
+
+const FRAME_TYPES: Record<EngineFrame["t"], true> = {
+  HELLO: true,
+  FOLDER_OFFER: true,
+  FOLDER_META: true,
+  FOLDER_ACCEPT: true,
+  FOLDER_DECLINE: true,
+  INDEX_REQ: true,
+  INDEX: true,
+  CHUNK_REQ: true,
+  CHUNK_ERR: true,
+  CANCEL: true,
+  SYNCED: true,
+};
+
+export interface EngineOptions {
+  me: DeviceId;
+  self: () => { name: string; publicKey: string };
+  db: FolderDb;
+  cache: ChunkCache;
+  openStore: (folderId: string) => Promise<LocalStore>;
+  now?: () => number;
+  settle?: (ms: number) => Promise<void>;
+}
+
+/** Keeps this device's folders in step with every connected member's. The caller owns `db` and the links. */
+export class SyncEngine {
+  private readonly o: EngineOptions;
+  private readonly now: () => number;
+  private readonly settle: (ms: number) => Promise<void>;
+  /** The active folders. */
+  private readonly runners = new Map<string, FolderRunner>();
+  /** Each peer's latest link; an ended session stays, so that its late frames are recognised. */
+  private readonly sessions = new Map<DeviceId, PeerSession>();
+  private readonly reloads = new Lane();
+  private state: "new" | "running" | "stopped" = "new";
+
+  private storageTimer: ReturnType<typeof setTimeout> | undefined;
+  private snapshot: FolderStatus[] = [];
+  private snapshotJson = "[]";
+  private snapshotAt = -Infinity;
+  private snapshotTimer: ReturnType<typeof setTimeout> | undefined;
+  private readonly listeners = new Set<() => void>();
+
+  constructor(o: EngineOptions) {
+    this.o = o;
+    this.now = o.now ?? Date.now;
+    this.settle = o.settle ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  }
+
+  async start(): Promise<void> {
+    if (this.state !== "new") return;
+    this.state = "running";
+    await this.reloadFolders();
+    this.publish();
+  }
+
+  /** Resolves when nothing writes to the database or the stores any more. */
+  async stop(): Promise<void> {
+    if (this.state === "stopped") return;
+    this.state = "stopped";
+    const sessions = [...this.sessions.values()];
+    for (const session of sessions) session.close();
+    await Promise.all(sessions.map((s) => s.drained()));
+    await Promise.all([...this.runners.values()].map((r) => r.stop()));
+    await this.reloads.run(async () => {});
+    clearTimeout(this.storageTimer);
+    this.storageTimer = undefined;
+    this.publish();
+  }
+
+  /** The link's channel must be open. */
+  peerUp(link: PeerLink): void {
+    if (this.state === "stopped" || link.channel.readyState !== "open") return;
+    this.sessions.get(link.peerId)?.close();
+    const session = new PeerSession(link, {
+      me: this.o.me,
+      now: this.now,
+      db: this.o.db,
+      cache: {
+        get: (h) => this.o.cache.get(h),
+        put: (h, data) => this.o.cache.put(h, data),
+        delete: (h) => this.o.cache.delete(h),
+        has: (h) => this.isFetched(h),
+      },
+      runners: this.runners,
+      chunkSaved: (hash, received) => this.chunkSaved(hash, received),
+      sessionClosed: () => this.sessionClosed(),
+    });
+    this.sessions.set(link.peerId, session);
+    if (this.state !== "running") return;
+    session.announce();
+    for (const runner of this.runners.values()) if (runner.storeFailed) void runner.scan();
+  }
+
+  /**
+   * An open channel means that a new link has replaced the one that went down. A session also ends by itself
+   * when its channel closes, so ignoring the call loses nothing.
+   */
+  peerDown(peerId: DeviceId): void {
+    const session = this.sessions.get(peerId);
+    if (session && session.link.channel.readyState !== "open") session.close();
+  }
+
+  /** false if it is not a frame of the engine's. */
+  onFrame(peerId: DeviceId, raw: { t: string } & Record<string, unknown>): boolean {
+    if (!Object.hasOwn(FRAME_TYPES, raw.t)) return false;
+    this.sessions.get(peerId)?.onFrame(raw);
+    return true;
+  }
+
+  /** false if it does not answer a request of the engine's. */
+  onChunk(peerId: DeviceId, streamId: number, data: Uint8Array): boolean {
+    return this.sessions.get(peerId)?.onChunk(streamId, data) ?? false;
+  }
+
+  async createFolder(name: string): Promise<string> {
+    const trimmed = name.trim();
+    if (!trimmed || trimmed.length > MAX_NAME) throw new Error(`a folder name has 1 to ${MAX_NAME} characters`);
+    const folderId = randomB64url(16);
+    const { me } = this.o;
+    const at = this.now();
+    await this.o.db.updateFolder(folderId, () => ({
+      folderId,
+      name: trimmed,
+      nameUpdatedAt: at,
+      nameUpdatedBy: me,
+      createdBy: me,
+      createdAt: at,
+      members: [
+        { deviceId: me, ...this.o.self(), addedBy: me, addedAt: at, acceptedAt: at, updatedAt: at, updatedBy: me },
+      ],
+      epoch: randomB64url(16),
+      headSeq: 0,
+      lastStamp: 0,
+      scannedSeq: 0,
+      status: "active",
+    }));
+    await this.reloadFolders();
+    return folderId;
+  }
+
+  /** Looks for changes in the folder. If that fails, the folder's status says so. */
+  async scan(folderId: string): Promise<void> {
+    await this.runner(folderId).scan();
+  }
+
+  /** The files missing from a folder in attention "emptied" were deleted on purpose. */
+  async confirmEmptied(folderId: string): Promise<void> {
+    await this.runner(folderId).confirmEmptied();
+  }
+
+  /** Call after folder records were written to the database, and tell every peer what is shared now. */
+  reloadFolders(): Promise<void> {
+    return this.reloads.run(async () => {
+      if (this.state !== "running") return;
+      const records = new Map((await this.o.db.listFolders()).map((r) => [r.folderId, r]));
+      for (const [folderId, runner] of [...this.runners]) {
+        const record = records.get(folderId);
+        const active = record?.status === "active" && isActiveMember(record, this.o.me);
+        if (active && record.epoch === runner.record.epoch) continue;
+        this.runners.delete(folderId);
+        await runner.stop();
+      }
+      for (const [folderId, record] of records) {
+        if (record.status !== "active" || !isActiveMember(record, this.o.me)) continue;
+        const runner = this.runners.get(folderId);
+        if (runner) await runner.setRecord(record);
+        else await this.addRunner(folderId);
+      }
+      this.announce();
+      this.changed();
+    });
+  }
+
+  /** Stays the same object until something in it changes. */
+  getSnapshot(): FolderStatus[] {
+    return this.snapshot;
+  }
+
+  subscribe(fn: () => void): () => void {
+    this.listeners.add(fn);
+    return () => void this.listeners.delete(fn);
+  }
+
+  /** What is still going on, for tests and diagnostics. Empty when only another event or a retry timer can add work. */
+  pendingWork(): string[] {
+    const out = [...this.runners.values()].flatMap((r) => r.work());
+    for (const [peerId, session] of this.sessions) out.push(...session.work().map((w) => `${peerId}: ${w}`));
+    if (this.snapshotTimer !== undefined) out.push("a snapshot is due");
+    return out;
+  }
+
+  private runner(folderId: string): FolderRunner {
+    const runner = this.runners.get(folderId);
+    if (!runner) throw new Error(`unknown folder: ${folderId}`);
+    return runner;
+  }
+
+  private async addRunner(folderId: string): Promise<void> {
+    // Read again: stopping an old runner may have taken a while, and it may have committed something.
+    const record = await this.o.db.getFolder(folderId);
+    if (!record || this.state !== "running") return;
+    const { me, db, cache, openStore } = this.o;
+    const runner = new FolderRunner(record, {
+      me,
+      now: this.now,
+      settle: this.settle,
+      db,
+      cache,
+      openStore,
+      changed: () => this.changed(),
+      opened: () => this.announce(),
+      storageFailed: () => this.pauseRequests(),
+      storagePaused: () => this.storageTimer !== undefined,
+    });
+    this.runners.set(folderId, runner);
+    await runner.forgetFormerMembers();
+    void runner.scan();
+  }
+
+  private announce(): void {
+    if (this.state === "running") for (const session of this.sessions.values()) session.announce();
+  }
+
+  /** Also true for chunks nobody waits for any more: a peer's wish list may be older than the last apply. */
+  private async isFetched(hash: Hash): Promise<boolean> {
+    if (![...this.runners.values()].some((r) => r.awaits(hash))) return true;
+    if (!(await this.o.cache.has(hash))) return false;
+    // Saved by a session that had ended by then, so nobody has been told.
+    this.chunkSaved(hash, false);
+    return true;
+  }
+
+  private chunkSaved(hash: Hash, received: boolean): void {
+    for (const runner of this.runners.values()) runner.chunkSaved(hash, received);
+  }
+
+  private pauseRequests(): void {
+    this.storageTimer ??= setTimeout(() => this.resumeRequests(), STORAGE_PAUSE_MS);
+  }
+
+  private resumeRequests(): void {
+    if (this.storageTimer === undefined) return;
+    clearTimeout(this.storageTimer);
+    this.storageTimer = undefined;
+    for (const runner of this.runners.values()) runner.poke(0, true);
+  }
+
+  private sessionClosed(): void {
+    if (![...this.sessions.values()].some((s) => !s.closed)) this.resumeRequests();
+    this.changed();
+  }
+
+  // ── snapshots ──────────────────────────────────────────────────────────
+
+  private changed(): void {
+    if (this.state === "stopped") return;
+    const wait = Math.min(SNAPSHOT_MS, Math.max(0, this.snapshotAt + SNAPSHOT_MS - this.now()));
+    this.snapshotTimer ??= setTimeout(() => this.publish(), wait);
+  }
+
+  private publish(): void {
+    clearTimeout(this.snapshotTimer);
+    this.snapshotTimer = undefined;
+    this.snapshotAt = this.now();
+    const next = [...this.runners.values()].map((r) => r.status());
+    // The rate falls without any event.
+    if (next.some((f) => f.bytesPerSec > 0)) this.changed();
+    const json = JSON.stringify(next);
+    if (json === this.snapshotJson) return;
+    this.snapshot = next;
+    this.snapshotJson = json;
+    for (const fn of [...this.listeners]) {
+      try {
+        fn();
+      } catch (error) {
+        console.error("[sync] a status listener failed", error);
+      }
+    }
+  }
+}
