@@ -291,6 +291,11 @@ Tombstones are kept in the index until **every current member** has acknowledged
 - A dir that holds only ignored files (§6.6) can't be deleted by a peer: it stays, and is announced as alive again.
 - Chunks in the cache that no pending file wants any more are only collected by the GC of §6.4, which does not exist yet.
 - The list of conflict copies in a folder's status is kept in memory, on the device that made them, until a restart.
+- Name exactness on case-insensitive disks applies to `write` and `mkdir` as well as `stat`. The random convergence test does not cover case-insensitive stores yet.
+- The folder database must be opened again if the browser closes it unexpectedly, and the app must retry (`reloadFolders()` or a restart) if the engine's `start()` rejects.
+- The periodic 30 s scan needs its own call: `engine.scan` also clears the 60 s wait after a failed write.
+- Speed on phones is unmeasured: strict commits per file (try 10 000 files), and the set of cached hashes, which should be kept in memory. Hashing workers need a place to be injected.
+- After a rapid rename a file can show "can't provide" for up to 60 s before it is asked for again.
 
 ## 7. Placements (where a folder lives on a device)
 
