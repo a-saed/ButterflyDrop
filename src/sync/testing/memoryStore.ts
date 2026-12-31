@@ -27,6 +27,7 @@ function concat(parts: Uint8Array[]): Uint8Array {
 
 export class MemoryStore implements LocalStore {
   trashed: string[] = [];
+  private readonly trashedHashes = new Set<string>();
   failOn: { write?: (path: string) => Error | null; read?: (path: string) => Error | null } = {};
   private readonly nodes = new Map<string, Node>();
   // Outlives deletion, so a recreated path never repeats an earlier mtime.
@@ -86,8 +87,10 @@ export class MemoryStore implements LocalStore {
     if (expected) this.checkExpected(path, expected);
     const node = this.nodes.get(path);
     if (!node) throw new NotFoundError(path);
-    if (node.kind === "file") this.trashed.push(path);
-    else if (this.below(path).length > 0) throw new NotEmptyError(path);
+    if (node.kind === "file") {
+      this.trashed.push(path);
+      this.trashedHashes.add(hashOf(node));
+    } else if (this.below(path).length > 0) throw new NotEmptyError(path);
     this.nodes.delete(path);
   }
 
@@ -121,11 +124,14 @@ export class MemoryStore implements LocalStore {
     return this.fileData(path);
   }
 
-  /** The folder's disk is gone. Call the result to bring back what was on it. */
+  /** The folder's disk is gone, with the trash. Call the result to bring back what was on it. */
   wipe(): () => void {
     const before = [...this.nodes];
+    const trash = [...this.trashedHashes];
     this.nodes.clear();
+    this.trashedHashes.clear();
     return () => {
+      for (const hash of trash) this.trashedHashes.add(hash);
       for (const [path, node] of before) {
         if (this.nodes.has(path)) continue;
         this.checkParents(path);
@@ -135,6 +141,11 @@ export class MemoryStore implements LocalStore {
   }
 
   /** path → sha-256 hex of the content; dirs → "dir". */
+  /** By SHA-256. */
+  isInTrash(hash: string): boolean {
+    return this.trashedHashes.has(hash);
+  }
+
   files(): Map<string, string> {
     return new Map([...this.nodes].map(([path, node]) => [path, node.kind === "dir" ? "dir" : hashOf(node)]));
   }

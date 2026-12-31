@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { makeRig, setupRigs } from "../testing/engineRig";
 import type { FolderDb } from "./folderDb";
-import { isActiveMember } from "./membership";
+import { findMember, isActiveMember } from "./membership";
 import { EMPTIED_MIN_FILES } from "./scanner";
 import type { FolderRecord } from "./types";
 
@@ -39,6 +39,8 @@ function noise(length: number, r: (below: number) => number): Uint8Array {
 
 /** What the seeds have covered. */
 const seen = { restartsMidTransfer: 0, pauses: 0, conflicts: 0, restored: 0, confirmed: 0, rejoined: 0, everyoneLeft: 0 };
+/** Seeds at whose end some content was left in the trash of a device only. */
+const savedByTrash: number[] = [];
 
 it.each(SEEDS)("random edits, drops and restarts always converge, lose nothing and leak nothing (seed %i)", { timeout: 60_000 }, async (seed) => {
   // The names of conflict copies hold the time.
@@ -104,8 +106,8 @@ it.each(SEEDS)("random edits, drops and restarts always converge, lose nothing a
     rig.run(p).catch((error: Error) => expect(error.message).toMatch(/not a member|no offer/));
 
   /**
-   * Contents that must still be in some file at the end: all that were ever written, except those replaced or
-   * deleted by a user who had them in front of them. Stricter than need be, as the trash does not count.
+   * Contents that must still be in some file or trash at the end: all that were ever written, except those
+   * replaced or deleted by a user who had them in front of them.
    * The user who edits a conflict copy counts too: the engine then need not keep that content elsewhere.
    */
   const alive = new Map<string, string>();
@@ -237,12 +239,23 @@ it.each(SEEDS)("random edits, drops and restarts always converge, lose nothing a
   const records = await rig.run(Promise.all(rig.devices.map(({ db }) => db.getFolder(F))));
   const isIn = (i: number, j: number) => records[i]?.status === "active" && isActiveMember(records[i], rig.devices[j].id);
   const inside = [0, 1, 2].filter((i) => isIn(i, i));
+  const knowsAsRemoved = (i: number, id: string) => findMember(records[i]!, id)?.removedAt !== undefined;
+  /**
+   * j left and was invited again, and who invited it can't tell i. Either i knows that one as gone too, as when
+   * two that left invite each other back. Or it is not active itself: it left as well, was invited again, and says
+   * nothing before it answers.
+   */
+  const cantKnow = (i: number, j: number) => {
+    const { id } = rig.devices[j];
+    const { addedBy } = findMember(records[j]!, id)!;
+    const inviter = rig.devices.findIndex((d) => d.id === addedBy);
+    return knowsAsRemoved(i, id) && inviter !== i && (knowsAsRemoved(i, addedBy) || records[inviter]?.status !== "active");
+  };
   for (const i of inside) {
     for (let j = 0; j < 3; j++) {
       // Two that removed each other, or whom only a removed one has invited, agree only once they are invited again.
       if (!removals && inside.includes(j)) {
-        // Two that left and invited each other back can't convince a third, for whom both are gone.
-        if (inside.some((k) => isIn(i, k) && isIn(k, j))) expect(isIn(i, j), `${j} in ${i}`).toBe(true);
+        if (!cantKnow(i, j)) expect(isIn(i, j), `${j} in ${i}`).toBe(true);
       } else if (!removals && records[j]?.status !== "offered") {
         // One that left and was invited again says nothing before it answers, not even that it had left.
         expect(isIn(i, j), `${j} in ${i}`).toBe(false);
@@ -255,7 +268,11 @@ it.each(SEEDS)("random edits, drops and restarts always converge, lose nothing a
   expect(leaks).toEqual([]);
   const expectNothingLost = () => {
     const left = new Set(rig.devices.flatMap((d) => [...d.store(F).files().values()]));
-    expect([...alive].filter(([hash]) => !left.has(hash))).toEqual([]);
+    const notInFiles = [...alive].filter(([hash]) => !left.has(hash));
+    // A file is moved, or saved as a conflict copy, and lost with the disk before the new path is anywhere else.
+    // The others have heard that the old one is gone, or was replaced.
+    expect(notInFiles.filter(([hash]) => !rig.devices.some((d) => d.store(F).isInTrash(hash)))).toEqual([]);
+    if (notInFiles.length) savedByTrash.push(seed);
   };
   if (!inside.length) {
     seen.everyoneLeft++;
@@ -310,4 +327,10 @@ it.each(SEEDS)("random edits, drops and restarts always converge, lose nothing a
 it.runIf(byDefault)("the seeds cover what they are meant to", () => {
   // Each comes up at least 6 times, so a change that shifts what a seed does need not fail here.
   for (const [what, times] of Object.entries(seen)) expect(times, what).toBeGreaterThanOrEqual(3);
+});
+
+it("hardly ever is something left in the trash only", () => {
+  if (savedByTrash.length) console.info(`only in the trash: seeds ${savedByTrash.join(", ")}`);
+  // About 1 seed in 1000 needs it. If many do, the engine throws away what it should keep.
+  expect(savedByTrash.length).toBeLessThanOrEqual(byDefault ? 0 : 1 + SEEDS.length / 200);
 });

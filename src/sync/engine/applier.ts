@@ -123,9 +123,9 @@ export async function applyPending(folderId: string, d: ApplyDeps): Promise<Appl
 
       if (!known) {
         if (isLive(row) && !found) throw new ChangedError(path);
+        const vv = same ? row.entry.vv : bump(row?.entry.vv ?? {});
         const entry: Entry = {
-          path, kind: "file", size, mtime, hash, chunks: refs, vv: bump(row?.entry.vv ?? {}), modifiedBy: d.me,
-          deleted: false,
+          path, kind: "file", size, mtime, hash, chunks: refs, vv, modifiedBy: d.me, deleted: false,
         };
         let observed: Observed;
         if (!found) {

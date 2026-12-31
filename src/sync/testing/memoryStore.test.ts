@@ -199,6 +199,12 @@ describe("trash", () => {
     expect(store.trashed).toEqual([]);
     await store.trash("f", (await store.stat("f"))!);
     expect(store.trashed).toEqual(["f"]);
+    const [one, two] = ["one", "two"].map(sha);
+    expect([one, two].map((hash) => store.isInTrash(hash))).toEqual([false, true]);
+    const restore = store.wipe();
+    expect(store.isInTrash(two)).toBe(false);
+    restore();
+    expect(store.isInTrash(two)).toBe(true);
     expect(store.files()).toEqual(new Map());
     await expect(store.trash("f", stale)).rejects.toThrow(ChangedError);
     await expect(store.trash("f")).rejects.toThrow(NotFoundError);
