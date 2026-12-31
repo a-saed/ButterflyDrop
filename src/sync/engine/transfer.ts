@@ -44,6 +44,15 @@ function trySend({ channel }: PeerLink, send: () => void): boolean {
   }
 }
 
+/** Runs a callback of the owner's. If it throws, that is logged and the transfers go on. */
+function notify(callback: () => void): void {
+  try {
+    callback();
+  } catch (error) {
+    console.error("[sync] a transfer callback failed", error);
+  }
+}
+
 interface Request {
   folderId: string;
   ref: ChunkRef;
@@ -68,12 +77,14 @@ export class Downloader {
   private readonly wishes = new Map<string, Map<Hash, ChunkRef>>();
   /** When each chunk failed. */
   private readonly failed = new Map<string, Map<Hash, number>>();
-  /** Chunks that arrived damaged once. */
+  /** Wanted chunks that arrived damaged once. */
   private readonly suspect = new Set<Hash>();
   private readonly active = new Map<number, Request>();
+  /** Cancelled requests whose data may still arrive. */
+  private readonly cancelled = new Set<number>();
   private nextId = 1;
   private filling = false;
-  /** Saving failed, probably for lack of space: request nothing until `want` is called. */
+  /** Saving failed, probably for lack of space, and `onFailed` said so: request nothing until `want` is called. */
   private storageFailed = false;
   private closed = false;
   private progressAt = 0;
@@ -93,14 +104,18 @@ export class Downloader {
   want(folderId: string, chunks: ChunkRef[]): void {
     if (this.closed) return;
     this.storageFailed = false;
+    this.dropExpiredFailures();
+    const failed = this.failed.get(folderId);
     const wishes = new Map<Hash, ChunkRef>();
-    for (const ref of chunks) if (!this.failedLately(folderId, ref.hash)) wishes.set(ref.hash, ref);
+    for (const ref of chunks) if (!failed?.has(ref.hash)) wishes.set(ref.hash, ref);
     if (wishes.size) this.wishes.set(folderId, wishes);
     else this.wishes.delete(folderId);
 
+    for (const hash of this.suspect) if (!this.isWanted(hash)) this.suspect.delete(hash);
     for (const [requestId, { ref, answered }] of [...this.active]) {
       if (answered || this.isWanted(ref.hash)) continue;
       this.active.delete(requestId);
+      this.cancelled.add(requestId);
       trySend(this.o.link, () => this.o.link.send({ t: "CANCEL", requestId }));
     }
     this.watch();
@@ -108,12 +123,14 @@ export class Downloader {
   }
 
   onData(requestId: number, data: Uint8Array): boolean {
-    // An id we issued that is no longer active was cancelled: its data may still arrive.
     if (requestId < 1 || requestId >= this.nextId) return false;
     if (this.closed) return true;
-    this.progressAt = this.o.now();
     const request = this.active.get(requestId);
-    if (request && !request.answered) {
+    const awaited = request !== undefined && !request.answered;
+    if (awaited || this.cancelled.has(requestId)) this.progressAt = this.o.now();
+    // Chunks come in the order of their requests, so older cancelled ones won't come any more.
+    for (const id of this.cancelled) if (id <= requestId) this.cancelled.delete(id);
+    if (awaited) {
       request.answered = true;
       void this.save(requestId, request, data);
     }
@@ -122,20 +139,28 @@ export class Downloader {
   }
 
   onError(requestId: number): void {
+    this.cancelled.delete(requestId);
     const request = this.active.get(requestId);
-    if (request && !request.answered) this.fail(requestId, request, "unavailable");
+    if (!request || request.answered) return;
+    // A peer that refuses is not stuck.
+    this.progressAt = this.o.now();
+    this.fail(requestId, request, "unavailable");
   }
 
   close(): void {
     this.closed = true;
     this.wishes.clear();
     this.active.clear();
+    this.cancelled.clear();
     this.watch();
   }
 
-  private failedLately(folderId: string, hash: Hash): boolean {
-    const at = this.failed.get(folderId)?.get(hash);
-    return at !== undefined && this.o.now() - at < FAILURE_MEMORY_MS;
+  private dropExpiredFailures(): void {
+    const now = this.o.now();
+    for (const [folderId, failed] of this.failed) {
+      for (const [hash, at] of failed) if (now - at >= FAILURE_MEMORY_MS) failed.delete(hash);
+      if (!failed.size) this.failed.delete(folderId);
+    }
   }
 
   private isWanted(hash: Hash): boolean {
@@ -146,36 +171,30 @@ export class Downloader {
     const { ref } = request;
     const intact = await verifyChunk(data, ref);
     if (this.closed) return;
-    if (!intact && !this.suspect.has(ref.hash)) {
+    if (!this.isWanted(ref.hash)) return this.release(requestId);
+    if (!intact) {
+      if (this.suspect.has(ref.hash)) return this.fail(requestId, request, "corrupt");
       // Still on the wish list, so it is requested once more.
       this.suspect.add(ref.hash);
-      this.release(requestId);
+      return this.release(requestId);
+    }
+
+    try {
+      await this.o.cache.put(ref.hash, data);
+    } catch {
+      if (!this.closed) this.fail(requestId, request, "storage");
       return;
     }
-    if (!intact) return this.fail(requestId, request, "corrupt");
-
-    if (this.isWanted(ref.hash)) {
-      try {
-        await this.o.cache.put(ref.hash, data);
-      } catch {
-        if (this.closed) return;
-        this.storageFailed = true;
-        this.fail(requestId, request, "storage");
-        return;
-      }
-      if (this.closed) return;
-      this.forget(ref.hash);
-      this.o.onChunk();
-    }
+    if (this.closed) return;
+    this.forget(ref.hash);
     this.release(requestId);
+    notify(this.o.onChunk);
   }
 
   private fail(requestId: number, { folderId, ref }: Request, reason: ChunkFailure): void {
-    // First, as onFailed may call want, which would cancel it.
-    this.active.delete(requestId);
     this.suspect.delete(ref.hash);
-    // The answer says nothing about a folder it wasn't asked for, unless both still want the same thing.
-    const told = this.wishes.get(folderId)?.has(ref.hash)
+    // The peer's answer says nothing about a folder it wasn't asked for, unless both still want the same thing.
+    const told = reason === "storage" || this.wishes.get(folderId)?.has(ref.hash)
       ? [...this.wishes].filter(([, wishes]) => wishes.get(ref.hash)?.size === ref.size).map(([id]) => id)
       : [];
     for (const id of told) {
@@ -183,8 +202,11 @@ export class Downloader {
       const failed = this.failed.get(id) ?? new Map<Hash, number>();
       this.failed.set(id, failed.set(ref.hash, this.o.now()));
     }
-    for (const id of told) if (!this.closed) this.o.onFailed(id, ref.hash, reason);
+    // Only if someone hears of it: nobody else would call want to go on.
+    if (reason === "storage" && told.length) this.storageFailed = true;
+    // Before onFailed, which may call want: that would cancel the request.
     this.release(requestId);
+    for (const id of told) if (!this.closed) notify(() => this.o.onFailed(id, ref.hash, reason));
   }
 
   private forget(hash: Hash): void {
@@ -306,30 +328,31 @@ export class Uploader {
   private async serveAll(): Promise<void> {
     if (this.serving) return;
     this.serving = true;
-    // A Set's iterator also visits requests added during the loop.
-    for (const f of this.queue) {
-      await this.serve(f);
-      this.queue.delete(f);
+    try {
+      // A Set's iterator also visits requests added during the loop.
+      for (const f of this.queue) {
+        try {
+          await this.serve(f);
+        } catch (error) {
+          if (!this.closed) console.error("[sync] answering a chunk request failed", error);
+          if (this.queue.has(f)) this.refuse(f, "READ_ERROR");
+        } finally {
+          this.queue.delete(f);
+        }
+      }
+    } finally {
+      this.serving = false;
     }
-    this.serving = false;
   }
 
   private async serve(f: ChunkReq): Promise<void> {
-    let found: { data: Uint8Array | null; stale: boolean };
-    try {
-      found = await this.find(f);
-    } catch (error) {
-      if (this.closed) return;
-      console.error("[sync] looking up a chunk failed", error);
-      if (this.queue.has(f)) this.refuse(f, "READ_ERROR");
-      return;
-    }
-    if (found.data) await this.room();
+    const { data, stale } = await this.find(f);
+    if (data) await this.room();
     if (this.queue.has(f)) {
-      if (found.data && this.o.mayRead(f.folderId)) await this.sendChunk(f.requestId, found.data);
+      if (data && this.o.mayRead(f.folderId)) await this.sendChunk(f.requestId, data);
       else this.refuse(f, "NOT_AVAILABLE");
     }
-    if (found.stale && !this.closed) this.o.onStale(f.folderId);
+    if (stale && !this.closed) notify(() => this.o.onStale(f.folderId));
   }
 
   private async find(f: ChunkReq): Promise<{ data: Uint8Array | null; stale: boolean }> {

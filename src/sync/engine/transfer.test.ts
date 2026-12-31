@@ -402,6 +402,144 @@ describe("Downloader", () => {
     expect(d.events.failed).toHaveLength(2);
   });
 
+  it("a failed save nobody was told of does not stop the rest", async () => {
+    const parts = Array.from({ length: 11 }, (_, i) => noise(100, i + 1));
+    const refs = await Promise.all(parts.map(refOf));
+    /** Has F's first chunk arrive, and its save fail once `meanwhile` has run. */
+    const failSave = async (d: ReturnType<typeof loneDownloader>, meanwhile: () => void) => {
+      let refuse = () => {};
+      vi.spyOn(d.cache, "put").mockReturnValueOnce(new Promise((_, reject) => (refuse = () => reject(new Error("full")))));
+      d.down.want(F, [refs[0]]);
+      await idle();
+      d.down.onData(1, parts[0]);
+      await idle();
+      meanwhile();
+      refuse();
+      await idle();
+    };
+
+    const replaced = loneDownloader();
+    await failSave(replaced, () => replaced.down.want(F, refs.slice(1)));
+    expect(replaced.events.failed).toEqual([]);
+    for (let i = 1; i <= 10; i++) replaced.down.onData(i + 1, parts[i]);
+    await idle();
+    for (let i = 1; i <= 10; i++) replaced.down.onData(i + 1, parts[i]);
+    await idle();
+    expect(replaced.events.chunks).toBe(10);
+
+    const shared = loneDownloader();
+    await failSave(shared, () => {
+      shared.down.want(G, [refs[0]]);
+      shared.down.want(F, []);
+    });
+    expect(shared.events.failed).toEqual([[G, refs[0].hash, "storage"]]);
+
+    const otherSize = loneDownloader();
+    await failSave(otherSize, () => {
+      otherSize.down.want(G, [{ ...refs[0], size: 99 }]);
+      otherSize.down.want(F, []);
+    });
+    expect(otherSize.events.failed).toEqual([]);
+    expect(otherSize.requests()[1]).toMatchObject({ folderId: G, size: 99 });
+    otherSize.down.close();
+  });
+
+  it("a peer that keeps refusing is not stuck", async () => {
+    const refs = await Promise.all(Array.from({ length: 100 }, (_, i) => refOf(noise(10, i + 1))));
+    const d = loneDownloader();
+    d.down.want(F, refs);
+    for (let id = 1; id <= 90; id++) {
+      await idle();
+      await vi.advanceTimersByTimeAsync(1000);
+      d.down.onError(id);
+    }
+    await idle();
+    expect(d.down.stats.outstanding).toBe(8);
+    expect(d.events.stuck).toBe(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(d.events.stuck).toBe(1);
+    d.down.close();
+  });
+
+  it("late data for a cancelled request is progress once; repeats are not", async () => {
+    const parts = [1, 2, 3].map((s) => noise(10, s));
+    const refs = await Promise.all(parts.map(refOf));
+    const d = loneDownloader();
+    d.down.want(F, refs);
+    await idle();
+    d.down.want(F, [refs[0], refs[2]]);
+    await vi.advanceTimersByTimeAsync(30_000);
+    d.down.onData(1, parts[0]);
+    await idle();
+    await vi.advanceTimersByTimeAsync(30_000);
+    d.down.onData(2, parts[1]);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(d.down.onData(1, parts[0])).toBe(true);
+    expect(d.down.onData(2, parts[1])).toBe(true);
+    d.down.onError(2);
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(d.events.stuck).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(d.events.stuck).toBe(1);
+    d.down.close();
+  });
+
+  it("damage is forgotten once no folder wants the chunk", async () => {
+    const ref = await refOf(noise(100, 1));
+    const bad = noise(100, 2);
+    const d = loneDownloader();
+    d.down.want(F, [ref]);
+    await idle();
+    d.down.onData(1, bad);
+    await idle();
+    d.down.want(F, []);
+    d.down.want(F, [ref]);
+    await idle();
+    expect(d.requests()).toHaveLength(3);
+    d.down.onData(3, bad);
+    await idle();
+    expect(d.events.failed).toEqual([]);
+    d.down.onData(4, bad);
+    await idle();
+    expect(d.events.failed).toEqual([[F, ref.hash, "corrupt"]]);
+  });
+
+  it("a callback that throws is logged and stalls nothing", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const parts = Array.from({ length: 10 }, (_, i) => noise(100, i + 1));
+    const refs = await Promise.all(parts.map(refOf));
+    const d = loneDownloader();
+    const seen: number[] = [];
+    const told: string[] = [];
+    const down = new Downloader({
+      link: d.link,
+      cache: d.cache,
+      now: () => Date.now(),
+      onChunk: () => {
+        seen.push(down.stats.outstanding);
+        throw new Error("onChunk");
+      },
+      onFailed: (folderId) => {
+        seen.push(down.stats.outstanding);
+        told.push(folderId);
+        throw new Error("onFailed");
+      },
+      onStuck: () => {},
+    });
+    down.want(F, refs);
+    down.want(G, [refs[1]]);
+    await idle();
+    down.onData(1, parts[0]);
+    await idle();
+    down.onError(2);
+    await idle();
+    expect(seen).toEqual([7, 7, 7]);
+    expect(told).toEqual([F, G]);
+    expect(d.requests()).toHaveLength(10);
+    expect(log).toHaveBeenCalledTimes(3);
+    down.close();
+  });
+
   it("a chunk being saved is not cancelled, and nothing is reported if close comes first", async () => {
     const data = noise(100, 1);
     const ref = await refOf(data);
@@ -659,6 +797,36 @@ describe("transfer over a link", () => {
     await until(() => r.got.streams.length === 1);
     expect(r.got.errors).toEqual([{ requestId: 1, code: "READ_ERROR" }]);
     expect(log).toHaveBeenCalledTimes(1);
+  });
+
+  it("callbacks that throw don't stop the requests behind them", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const r = await makeRig({ "a.bin": noise(100, 1), "b.bin": noise(100, 2) });
+    r.store.userDelete("a.bin");
+    const mayRead = vi.fn(() => true).mockImplementationOnce(() => {
+      throw new Error("mayRead");
+    });
+    const onStale = vi.fn(() => {
+      throw new Error("onStale");
+    });
+    const up = new Uploader({
+      link: { peerId: "down", channel: r.far, send: (f) => encodeControl(f, 0).forEach((p) => r.far.send(p)) },
+      db: r.db,
+      storeFor: () => r.store,
+      mayRead,
+      onStale,
+    });
+    up.request(r.req(1, r.refs["b.bin"][0]));
+    up.request(r.req(2, r.refs["a.bin"][0]));
+    up.request(r.req(3, r.refs["b.bin"][0]));
+    await until(() => r.got.streams.length === 1);
+    expect(r.got.streams).toEqual([3]);
+    expect(r.got.errors).toEqual([
+      { requestId: 1, code: "READ_ERROR" },
+      { requestId: 2, code: "NOT_AVAILABLE" },
+    ]);
+    expect(onStale).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledTimes(2);
   });
 
   it("request 65 gets READ_ERROR; the 64 before it are served in order", async () => {
