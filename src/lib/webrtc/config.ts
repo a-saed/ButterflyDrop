@@ -9,9 +9,8 @@ import { SIGNALING_URL } from "@/lib/signalingConfig";
  *  - ExpressTURN (from env vars) — fallback if Cloudflare is unreachable
  *  - Google / Cloudflare STUN — for direct candidates on LAN
  *
- * iceCandidatePoolSize: pre-gathers candidates before negotiation starts so
- * the first offer/answer round-trip can include candidates immediately,
- * reducing connection setup time noticeably on mobile.
+ * iceCandidatePoolSize 0: no pre-gathering. With a pool, Chromium's answering
+ * side now and then gathers no candidates at all and the first connect stalls.
  *
  * bundlePolicy "max-bundle": all media/data tracks share a single transport,
  * which means fewer ICE component pairs to check and faster connection.
@@ -143,12 +142,11 @@ export const defaultWebRTCConfig: WebRTCConfig = {
 export const rtcConfiguration: RTCConfiguration = {
   ...defaultWebRTCConfig,
   /**
-   * Pre-gather 10 ICE candidates in the background as soon as the
-   * RTCPeerConnection is created.  When createOffer() is called the
-   * candidates are already available, so they travel in the first
-   * signaling round-trip instead of trickling in afterwards.
+   * Keep this at 0. With a pool of 10, 3 of 88 first connections stalled
+   * (the answerer never gathered a candidate, so ICE never started) until the
+   * watchdog restarted them; with 0, none of 50 did. Candidates trickle anyway.
    */
-  iceCandidatePoolSize: 10,
+  iceCandidatePoolSize: 0,
   /**
    * Negotiate all tracks/channels over a single DTLS transport.
    * Fewer ICE component pairs → faster candidate checking.
