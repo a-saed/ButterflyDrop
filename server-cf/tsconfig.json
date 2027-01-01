@@ -1,0 +1,31 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022"],
+    "types": ["@cloudflare/workers-types", "node"],
+    "strict": true,
+    "noImplicitAny": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": false,
+    "resolveJsonModule": true,
+    "paths": {
+      "@shared/*": ["../server/src/sync/*"]
+    }
+  },
+  "include": [
+    "src/**/*.ts",
+    "../server/src/sync/hub.ts",
+    "../server/src/sync/canonical.ts",
+    "../server/src/sync/verify.ts",
+    "../server/src/sync/rateLimit.ts"
+  ]
+}

@@ -1,0 +1,29 @@
+name = "butterfly-drop-signaling"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Allowed origins for CORS — override via `wrangler secret` or env bindings per environment.
+[vars]
+ALLOWED_ORIGINS = "https://butterfly-drop.vercel.app,https://butterfly-drop.pages.dev,http://localhost:5173,http://localhost:3000"
+
+# Durable Objects: one per Drop session (sharded by session id), one global Sync Hub.
+[[durable_objects.bindings]]
+name = "DROP_SESSION"
+class_name = "DropSessionDO"
+
+[[durable_objects.bindings]]
+name = "SYNC_HUB"
+class_name = "SyncHubDO"
+
+# SQLite-backed DOs (free tier).
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["DropSessionDO", "SyncHubDO"]
+
+# Secrets (set via `wrangler secret put`):
+#   CLOUDFLARE_TURN_KEY_ID
+#   CLOUDFLARE_TURN_API_TOKEN
+
+[observability]
+enabled = true
