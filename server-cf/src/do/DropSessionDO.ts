@@ -17,6 +17,15 @@ import type { Env } from "../types.js";
 
 const PEER_GRACE_MS = 12_000;
 const ID_MAX = 128;
+// Matches the old Node server's shared `ws` WebSocketServer maxPayload, which
+// capped every message (Drop and Sync traffic alike) at 64 KiB and closed the
+// socket with 1009 when exceeded.
+const MAX_MESSAGE_BYTES = 64 * 1024;
+
+/** Byte length of a WS message payload, not JS string length (UTF-16 code units undercount multi-byte text). */
+function byteLengthOf(raw: string | ArrayBuffer): number {
+  return typeof raw === "string" ? new TextEncoder().encode(raw).length : raw.byteLength;
+}
 
 interface PeerAttachment {
   peerId: string;
@@ -68,6 +77,15 @@ export class DropSessionDO implements DurableObject {
   // ── WebSocket Hibernation API handlers ────────────────────────────────────
 
   async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
+    if (byteLengthOf(raw) > MAX_MESSAGE_BYTES) {
+      try {
+        ws.close(1009, "message too big");
+      } catch {
+        /* already gone */
+      }
+      return;
+    }
+
     let msg: DropMsg;
     try {
       const text = typeof raw === "string" ? raw : new TextDecoder().decode(raw);

@@ -58,9 +58,10 @@ export class SyncHubDO implements DurableObject {
     this.hub.attach(conn);
 
     ws.addEventListener("message", (event: MessageEvent) => {
-      const raw = event.data;
-      const text = typeof raw === "string" ? raw : new TextDecoder().decode(raw as ArrayBuffer);
-      if (text.length > MAX_MESSAGE_BYTES) {
+      const raw = event.data as string | ArrayBuffer;
+      const byteLength =
+        typeof raw === "string" ? new TextEncoder().encode(raw).length : raw.byteLength;
+      if (byteLength > MAX_MESSAGE_BYTES) {
         try {
           ws.close(1009, "message too big");
         } catch {
@@ -68,6 +69,7 @@ export class SyncHubDO implements DurableObject {
         }
         return;
       }
+      const text = typeof raw === "string" ? raw : new TextDecoder().decode(raw);
       let msg: { type: string } & Record<string, unknown>;
       try {
         msg = JSON.parse(text);
