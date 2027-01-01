@@ -909,7 +909,15 @@ export function useWebRTC() {
       // still open, still joined under the same peer ID, referenced by
       // nothing and so never closed, until the server supersedes it. That is
       // the duplicate same-peer-ID join churn in the logs.
-      const signaling = new SignalingClient(SIGNALING_URL);
+      // The session id is appended to the connect URL (not just sent in the
+      // first message) so a path-routed backend — the Cloudflare Workers
+      // signaling server shards one Durable Object per session — can place
+      // this socket correctly before any message arrives. The Render server
+      // ignores the extra path segment (it upgrades on any path), so this is
+      // backward compatible with both backends.
+      const signaling = new SignalingClient(
+        `${SIGNALING_URL}/session/${encodeURIComponent(session.id)}`,
+      );
       signalingRef.current = signaling;
 
       // Wire hotspot detector to track reconnect events
