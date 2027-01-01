@@ -27,6 +27,12 @@ describe("waitForBufferDrain", () => {
     dc.bufferedAmount = 0; fire("bufferedamountlow");
     await expect(p).resolves.toBeUndefined(); expect(count()).toBe(0);
   });
+  it("resolves on a bufferedamountlow exactly at the threshold", async () => {
+    const { dc, fire, count } = fakeChannel();
+    const p = waitForBufferDrain(dc, 64 * 1024);
+    dc.bufferedAmount = 64 * 1024; fire("bufferedamountlow");
+    expect(count()).toBe(0); await p;
+  });
   it("resolves when a poll sees the buffer drained", async () => {
     const { dc } = fakeChannel();
     const p = waitForBufferDrain(dc, 64 * 1024);
