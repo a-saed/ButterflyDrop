@@ -65,7 +65,8 @@ export class FlowControl {
   private fileId: string | null = null;
   private piecesOfFile = 0;
 
-  private rates: { at: number; rate: number }[] = [];
+  /** Measured rates that no later one has exceeded, so the first is the highest. */
+  private readonly rates: { at: number; rate: number }[] = [];
   private roundTrip = Infinity;
   private roundTripAt = 0;
   private probing = false;
@@ -164,9 +165,11 @@ export class FlowControl {
     }
 
     const memory = Math.max(RATE_MEMORY_MS, 10 * this.roundTrip);
-    this.rates.push({ at: now, rate: (this.acked - ackedBefore) / ms });
-    this.rates = this.rates.filter(({ at }) => now - at <= memory);
-    const rate = this.rates.reduce((max, r) => Math.max(max, r.rate), 0);
+    const latest = { at: now, rate: (this.acked - ackedBefore) / ms };
+    while (this.rates.length > 0 && this.rates[this.rates.length - 1].rate <= latest.rate) this.rates.pop();
+    this.rates.push(latest);
+    while (now - this.rates[0].at > memory) this.rates.shift();
+    const { rate } = this.rates[0];
 
     this.unreported = this.acksEveryPiece ? 0 : Math.min(arrivedBytes, rate * UNREPORTED_MS);
     if (this.probing) {
