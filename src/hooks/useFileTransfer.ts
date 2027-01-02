@@ -5,13 +5,10 @@ import type {
   TransferMetadata,
 } from "@/types/transfer";
 
+import { createFileMetadata } from "@/lib/fileUtils";
+import { DEFAULT_ACK_INTERVAL, FlowControl } from "@/lib/webrtc/flowControl";
+import { PIECE_SIZE, sendFileData } from "@/lib/webrtc/sendFile";
 import {
-  readFileInChunks,
-  getChunkSize,
-  createFileMetadata,
-} from "@/lib/fileUtils";
-import {
-  waitForBufferDrain,
   ChannelClosedError,
   DrainStalledError,
 } from "@/lib/webrtc/waitForBufferDrain";
@@ -34,7 +31,9 @@ interface TransferMessage {
   isLastChunk?: boolean;
   timestamp?: number;
   data?: TransferMetadata;
-  /** For chunk-ack: highest sequence successfully received */
+  /** For metadata: acknowledge every this many chunks. Older receivers do so every 10. */
+  ackEvery?: number;
+  /** For chunk-ack: highest sequence of the file successfully received, -1 before the first */
   ackedUpTo?: number;
   /** For resume: which sequence to resume from */
   resumeFrom?: number;
@@ -101,15 +100,54 @@ const initialState: TransferState = {
   receivedFiles: [],
 };
 
+/** An empty file is sent without chunks, but needs one to be saved and to count as complete. */
+function addEmptyChunk(
+  meta: FileMetadata,
+  chunks: { seq: number; data: ArrayBuffer }[],
+): void {
+  if (meta.size === 0 && chunks.length === 0) {
+    chunks.push({ seq: 0, data: new ArrayBuffer(0) });
+  }
+}
+
+/** Answers a message of the sender's: chunks up to `ackedUpTo` of the file have arrived. */
+function sendAck(event: MessageEvent, fileId: string, ackedUpTo: number): void {
+  try {
+    (event.target as RTCDataChannel).send(
+      JSON.stringify({
+        type: "chunk-ack",
+        fileId,
+        ackedUpTo,
+        timestamp: Date.now(),
+      }),
+    );
+  } catch (error) {
+    console.warn("Failed to send chunk ACK:", error);
+  }
+}
+
+/** The chunk from which to go on with the file that `received` bytes of all files end in. */
+function resumePoint(files: File[], received: number): number {
+  for (const { size } of files) {
+    if (received < size) return Math.floor(received / PIECE_SIZE);
+    received -= size;
+  }
+  return 0;
+}
+
+/** How long to wait for a receiver to announce that it acknowledges every chunk. */
+const RECEIVER_ANSWER_MS = 300;
+
 /**
  * File transfer hook - Snapdrop-style fast protocol
  *
  * Protocol (SIMPLE & FAST):
  * 1. Send metadata
- * 2. Send chunks: JSON header immediately followed by binary data
+ * 2. Send chunks: JSON header immediately followed by binary data (sendFile.ts)
  * 3. Send complete
  *
- * Key: Small chunks (16KB), no ACKs, just buffer management
+ * The receiver pairs each header with the next binary message, so messages
+ * must be handled strictly in the order they arrive.
  */
 export function useFileTransfer() {
   const [state, setState] = useState<TransferState>(initialState);
@@ -123,6 +161,7 @@ export function useFileTransfer() {
     lastUpdate: number;
     pendingFileId?: string;
     pendingSequence?: number;
+    ackInterval: number;
   }
 
   const receiversRef = useRef<Map<string, ReceiverState>>(new Map());
@@ -179,22 +218,8 @@ export function useFileTransfer() {
 
   const receivedFilesBackupRef = useRef<ReceivedFile[]>([]);
 
-  // Sending state with ACK tracking for resume capability
-  const sendingRef = useRef<{
-    active: boolean;
-    startTime: number;
-    totalBytes: number;
-    bytesTransferred: number;
-    ackedUpTo: number; // highest sequence ACK'd by receiver
-    totalChunks: number; // total chunks to send
-  }>({
-    active: false,
-    startTime: 0,
-    totalBytes: 0,
-    bytesTransferred: 0,
-    ackedUpTo: -1,
-    totalChunks: 0,
-  });
+  /** The transfer being sent to each peer, which needs that peer's ACKs to go on. */
+  const sendingRef = useRef<Map<string, FlowControl>>(new Map());
 
   const setupChannelsRef = useRef<Set<string>>(new Set());
 
@@ -202,68 +227,6 @@ export function useFileTransfer() {
   const closeListenersRef = useRef<
     Map<string, { channel: RTCDataChannel; listener: () => void }>
   >(new Map());
-
-  // Adaptive flow control thresholds
-  const BUFFER_LOW = 64 * 1024; // 64 KB - safe to send aggressively
-  const BUFFER_HIGH = 512 * 1024; // 512 KB - pause
-
-  /**
-   * Adaptive flow control - window-based sending
-   * Instead of waiting for buffer=0, send multiple chunks then check
-   */
-  interface FlowControlState {
-    windowSize: number;
-    lastCheck: number;
-  }
-
-  const flowControlRef = useRef<Map<RTCDataChannel, FlowControlState>>(
-    new Map(),
-  );
-
-  /**
-   * Get or create flow control state for a channel
-   */
-  const getFlowControlState = useCallback(
-    (channel: RTCDataChannel): FlowControlState => {
-      if (!flowControlRef.current.has(channel)) {
-        flowControlRef.current.set(channel, {
-          windowSize: 4, // Start with 4 chunks per window
-          lastCheck: Date.now(),
-        });
-      }
-      return flowControlRef.current.get(channel)!;
-    },
-    [],
-  );
-
-  /**
-   * Adapt window size based on buffer level
-   */
-  const adaptWindowSize = useCallback(
-    (channel: RTCDataChannel) => {
-      const state = getFlowControlState(channel);
-      const bufferRatio = channel.bufferedAmount / BUFFER_HIGH;
-
-      if (bufferRatio < 0.25) {
-        // Buffer is low - send more aggressively
-        state.windowSize = Math.min(Math.floor(state.windowSize * 1.5), 16);
-      } else if (bufferRatio < 0.5) {
-        // Buffer is medium - maintain current rate
-        // No change
-      } else if (bufferRatio < 0.75) {
-        // Buffer is getting high - slow down
-        state.windowSize = Math.max(Math.floor(state.windowSize * 0.8), 2);
-      } else {
-        // Buffer is very high - pause
-        state.windowSize = 1;
-      }
-
-      console.log(
-        `🔄 Window size: ${state.windowSize}, buffer: ${(channel.bufferedAmount / 1024).toFixed(0)} KB`,
-      );
-    },
-    [getFlowControlState, BUFFER_HIGH],
-  );
 
   const formatBytes = useCallback((bytes: number): string => {
     if (bytes === 0) return "0 B";
@@ -381,15 +344,10 @@ export function useFileTransfer() {
           if ((message.type as string) === "__keepalive") return;
 
           // ── Chunk ACK (receiver → sender) ───────────────────────────────
-          // Receiver confirms chunks received. Sender uses this for resume
-          // capability — if transfer fails, resume from ackedUpTo + 1.
+          // Receiver confirms chunks received. The sender paces itself by them
+          // and knows from where a failed transfer could be resumed.
           if (message.type === "chunk-ack" && message.ackedUpTo !== undefined) {
-            if (sendingRef.current.active) {
-              sendingRef.current.ackedUpTo = message.ackedUpTo;
-              console.log(
-                `✅ Sender received ACK up to chunk ${message.ackedUpTo}/${sendingRef.current.totalChunks - 1}`,
-              );
-            }
+            sendingRef.current.get(peerId)?.onAck(message.fileId, message.ackedUpTo);
             return;
           }
 
@@ -456,7 +414,8 @@ export function useFileTransfer() {
               `📦 Receiving ${metadata.files.length} files from ${peerName}`,
             );
 
-            const receiverState = {
+            const ackInterval = message.ackEvery === 1 ? 1 : DEFAULT_ACK_INTERVAL;
+            const receiverState: ReceiverState = {
               filesMetadata: metadata.files,
               receivedChunks: new Map<
                 string,
@@ -465,6 +424,7 @@ export function useFileTransfer() {
               receivedBytes: 0,
               startTime: Date.now(),
               lastUpdate: Date.now(),
+              ackInterval,
             };
 
             metadata.files.forEach((file) => {
@@ -472,6 +432,10 @@ export function useFileTransfer() {
             });
 
             receiversRef.current.set(peerId, receiverState);
+
+            if (ackInterval === 1 && metadata.files.length > 0) {
+              sendAck(event, metadata.files[0].id, -1);
+            }
 
             const totalSize = metadata.files.reduce(
               (sum, f) => sum + f.size,
@@ -511,6 +475,7 @@ export function useFileTransfer() {
             const receivedFiles: ReceivedFile[] = receiver.filesMetadata.map(
               (meta) => {
                 const chunkData = receiver.receivedChunks.get(meta.id) || [];
+                addEmptyChunk(meta, chunkData);
 
                 // Sort chunks by sequence number to ensure correct order
                 chunkData.sort((a, b) => a.seq - b.seq);
@@ -582,13 +547,6 @@ export function useFileTransfer() {
           event.data instanceof ArrayBuffer ||
           event.data instanceof Blob
         ) {
-          let chunk: ArrayBuffer;
-          if (event.data instanceof Blob) {
-            chunk = await event.data.arrayBuffer();
-          } else {
-            chunk = event.data;
-          }
-
           const receiver = receiversRef.current.get(peerId);
           if (!receiver) return;
 
@@ -600,6 +558,14 @@ export function useFileTransfer() {
             console.error(`❌ No fileId for binary chunk`);
             return;
           }
+          receiver.pendingFileId = undefined;
+          receiver.pendingSequence = undefined;
+
+          // Awaiting lets later messages in, so the header is taken before.
+          const chunk: ArrayBuffer =
+            event.data instanceof Blob
+              ? await event.data.arrayBuffer()
+              : event.data;
 
           // Store chunk with sequence number
           const chunks = receiver.receivedChunks.get(fileId) || [];
@@ -607,29 +573,9 @@ export function useFileTransfer() {
           receiver.receivedChunks.set(fileId, chunks);
           receiver.receivedBytes += chunk.byteLength;
 
-          console.log(
-            `💾 Chunk ${seq} for ${fileId.slice(0, 8)}... (${chunk.byteLength} bytes) - total: ${chunks.length} chunks`,
-          );
-
-          // Send ACK periodically (every 10 chunks) so sender can resume if transfer fails
-          if (chunks.length % 10 === 0) {
-            try {
-              const dataChannel = event.target as RTCDataChannel;
-              dataChannel.send(
-                JSON.stringify({
-                  type: "chunk-ack",
-                  ackedUpTo: seq,
-                  timestamp: Date.now(),
-                }),
-              );
-            } catch (error) {
-              console.warn("Failed to send chunk ACK:", error);
-            }
+          if (chunks.length % receiver.ackInterval === 0) {
+            sendAck(event, fileId, seq);
           }
-
-          // Clear pending
-          receiver.pendingFileId = undefined;
-          receiver.pendingSequence = undefined;
 
           // Check if we've received all data (auto-finalize if complete)
           const totalBytes = receiver.filesMetadata.reduce(
@@ -647,6 +593,7 @@ export function useFileTransfer() {
             const receivedFiles: ReceivedFile[] = receiver.filesMetadata.map(
               (meta) => {
                 const chunkData = receiver.receivedChunks.get(meta.id) || [];
+                addEmptyChunk(meta, chunkData);
                 chunkData.sort((a, b) => a.seq - b.seq);
 
                 const copiedChunks: ArrayBuffer[] = chunkData.map(
@@ -742,8 +689,12 @@ export function useFileTransfer() {
 
       console.log(`📥 Setting up receiver for ${peerName}`);
       dataChannel.binaryType = "arraybuffer";
+      // Messages that arrive before the replay below must not overtake it.
+      let held: MessageEvent[] | null =
+        queuedMessages.length > 0 ? [...queuedMessages] : null;
       dataChannel.onmessage = (event) => {
-        handleMessage(peerId, peerName, event);
+        if (held) held.push(event);
+        else handleMessage(peerId, peerName, event);
       };
 
       const onClose = () => abortReceive(peerId, "Connection lost");
@@ -757,13 +708,14 @@ export function useFileTransfer() {
 
       // Replay queued messages after the current effect batch so BDP session
       // lifecycle has run (otherwise bdpHandler would drop BDP frames for unknown peer)
-      if (queuedMessages.length > 0) {
-        const replay = () => {
-          queuedMessages.forEach((event) => {
+      if (held) {
+        setTimeout(() => {
+          const events = held ?? [];
+          held = null;
+          events.forEach((event) => {
             handleMessage(peerId, peerName, event);
           });
-        };
-        setTimeout(replay, 0);
+        }, 0);
       }
     },
     [handleMessage, abortReceive],
@@ -777,7 +729,7 @@ export function useFileTransfer() {
       peerName: string,
       /** Optional: set to folder name when this is a folder-sync transfer */
       folderName?: string,
-      /** Optional: resume from this chunk sequence (for retry after failure) */
+      /** Optional: resume the first file from this chunk (of PIECE_SIZE bytes) */
       resumeFromChunk?: number,
     ) => {
       if (!dataChannel || dataChannel.readyState !== "open") {
@@ -791,16 +743,12 @@ export function useFileTransfer() {
       );
 
       const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
-      const isResume = resumeFromChunk !== undefined && resumeFromChunk >= 0;
+      const firstPiece = Math.max(0, resumeFromChunk ?? 0);
+      const resumedBytes = Math.min(firstPiece * PIECE_SIZE, files[0]?.size ?? 0);
 
-      sendingRef.current = {
-        active: true,
-        startTime: isResume ? Date.now() : Date.now(),
-        totalBytes,
-        bytesTransferred: isResume ? resumeFromChunk * 16 * 1024 : 0, // rough estimate
-        ackedUpTo: isResume ? resumeFromChunk - 1 : -1,
-        totalChunks: 0,
-      };
+      const startTime = Date.now();
+      const flow = new FlowControl();
+      sendingRef.current.set(peerId, flow);
 
       setState((prev) => ({
         ...prev,
@@ -826,6 +774,7 @@ export function useFileTransfer() {
           JSON.stringify({
             type: "metadata",
             data: metadata,
+            ackEvery: 1,
             timestamp: Date.now(),
           }),
         );
@@ -845,114 +794,41 @@ export function useFileTransfer() {
             },
           }));
         }
-        await new Promise((resolve) => setTimeout(resolve, 50));
-
-        // Get optimal chunk size based on total file size
-        const chunkSize = getChunkSize(totalBytes);
-        console.log(
-          `📦 Using chunk size: ${(chunkSize / 1024).toFixed(0)} KB for ${(totalBytes / 1024 / 1024).toFixed(1)} MB total`,
-        );
+        await flow.waitForReceiver(RECEIVER_ANSWER_MS);
 
         let lastUpdate = Date.now();
-        const flowState = getFlowControlState(dataChannel);
-
-        // Send each file
-        for (let i = 0; i < files.length; i++) {
-          const file = files[i];
-          const fileMeta = fileMetadata[i];
-
-          console.log(
-            `📦 Sending: ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB)`,
-          );
-
-          const chunks: ArrayBuffer[] = [];
-
-          // Collect chunks first (for window-based sending)
-          for await (const chunk of readFileInChunks(file, chunkSize)) {
-            chunks.push(chunk);
-          }
-
-          // Send chunks in windows (skip already-sent chunks if resuming)
-          let chunkIndex = isResume && resumeFromChunk !== undefined ? resumeFromChunk : 0;
-          sendingRef.current.totalChunks = chunks.length;
-
-          while (chunkIndex < chunks.length) {
-            if (dataChannel.readyState !== "open") {
-              throw new Error("Connection lost");
-            }
-
-            // Check buffer and adapt window size
-            adaptWindowSize(dataChannel);
-            const windowSize = flowState.windowSize;
-
-            // Send a window of chunks
-            const windowEnd = Math.min(chunkIndex + windowSize, chunks.length);
-
-            for (let w = chunkIndex; w < windowEnd; w++) {
-              const chunk = chunks[w];
-              const isLastChunk = w === chunks.length - 1;
-
-              // Send chunk metadata
-              const header = {
-                type: "chunk" as const,
-                fileId: fileMeta.id,
-                sequenceNumber: w,
-                isLastChunk,
-              };
-
-              dataChannel.send(JSON.stringify(header));
-
-              // Small delay to ensure header is processed
-              await new Promise((resolve) => setTimeout(resolve, 1));
-
-              // Send binary data
-              dataChannel.send(chunk);
-
-              sendingRef.current.bytesTransferred += chunk.byteLength;
-
-              console.log(
-                `📤 Sent chunk ${w}/${chunks.length - 1} (${chunk.byteLength} bytes)${isResume && w >= (resumeFromChunk ?? 0) ? " [resumed]" : ""}`,
-              );
-            }
-
-            chunkIndex = windowEnd;
-
-            // Wait for buffer to drain before next window
-            await waitForBufferDrain(dataChannel, BUFFER_LOW);
-
-            // Update progress (throttled)
-            const now = Date.now();
-            if (now - lastUpdate > 100) {
+        await sendFileData(
+          dataChannel,
+          files.map((file, i) => ({ id: fileMetadata[i].id, file })),
+          flow,
+          {
+            firstPiece,
+            onProgress: ({ fileIndex, bytesSent }) => {
+              const now = Date.now();
+              if (now - lastUpdate <= 100) return;
               lastUpdate = now;
 
-              const elapsed = (now - sendingRef.current.startTime) / 1000;
-              const speed = sendingRef.current.bytesTransferred / elapsed;
-              const remaining =
-                totalBytes - sendingRef.current.bytesTransferred;
-              const eta = speed > 0 ? remaining / speed : 0;
-              const percentage =
-                (sendingRef.current.bytesTransferred / totalBytes) * 100;
+              const elapsed = (now - startTime) / 1000;
+              const speed = (bytesSent - resumedBytes) / elapsed;
+              const eta = speed > 0 ? (totalBytes - bytesSent) / speed : 0;
 
               setState((prev) => ({
                 ...prev,
                 sendProgress: {
-                  fileId: fileMeta.id,
-                  fileName: fileMeta.name,
-                  bytesTransferred: sendingRef.current.bytesTransferred,
+                  fileId: fileMetadata[fileIndex].id,
+                  fileName: fileMetadata[fileIndex].name,
+                  bytesTransferred: bytesSent,
                   totalBytes,
-                  percentage,
+                  percentage: (bytesSent / totalBytes) * 100,
                   speed,
                   eta,
                 },
               }));
-            }
-          }
-
-          console.log(`✅ Sent: ${file.name}`);
-        }
+            },
+          },
+        );
 
         // Send completion
-        await waitForBufferDrain(dataChannel, BUFFER_LOW);
         dataChannel.send(
           JSON.stringify({
             type: "transfer-complete",
@@ -970,18 +846,13 @@ export function useFileTransfer() {
           sendProgress: null,
           sendingToPeer: null,
         }));
-
-        sendingRef.current.active = false;
       } catch (error) {
         console.error(`Send error:`, error);
 
         // On connection loss, offer resume capability
-        const isResumable =
-          sendingRef.current.ackedUpTo >= 0 &&
-          sendingRef.current.ackedUpTo < sendingRef.current.totalChunks - 1;
-        const resumeHint = isResumable
-          ? ` (can resume from chunk ${sendingRef.current.ackedUpTo + 1})`
-          : "";
+        const resumeFrom = resumePoint(files, resumedBytes + flow.acked);
+        const resumeHint =
+          resumeFrom > 0 ? ` (can resume from chunk ${resumeFrom})` : "";
 
         setState((prev) => ({
           ...prev,
@@ -996,7 +867,6 @@ export function useFileTransfer() {
                   : "Unknown error",
           sendingToPeer: null,
         }));
-        sendingRef.current.active = false;
 
         // Tell the receiver to reset if the channel is still usable
         if (dataChannel.readyState === "open") {
@@ -1009,9 +879,11 @@ export function useFileTransfer() {
           }
         }
         throw error;
+      } finally {
+        if (sendingRef.current.get(peerId) === flow) sendingRef.current.delete(peerId);
       }
     },
-    [BUFFER_LOW, getFlowControlState, adaptWindowSize],
+    [],
   );
 
   const resetSendState = useCallback(() => {

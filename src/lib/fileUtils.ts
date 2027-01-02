@@ -1,8 +1,5 @@
 import type { FileMetadata, FolderMetadata } from '@/types/transfer'
 
-// Base chunk size for WebRTC DataChannel
-const BASE_CHUNK_SIZE = 16384 // 16 KB
-
 /**
  * Generate a UUID - uses crypto.randomUUID if available, otherwise falls back to a custom implementation
  * Compatible with older browsers and mobile devices
@@ -24,29 +21,6 @@ function generateUUID(): string {
     const v = c === 'x' ? r : (r & 0x3) | 0x8;
     return v.toString(16);
   });
-}
-
-/**
- * Get optimal chunk size based on file size
- * Larger files benefit from larger chunks (less overhead)
- */
-export function getChunkSize(fileSize?: number): number {
-  if (!fileSize) {
-    return BASE_CHUNK_SIZE;
-  }
-  
-  // Small files (<10MB): use 16 KB
-  if (fileSize < 10 * 1024 * 1024) {
-    return BASE_CHUNK_SIZE;
-  }
-  
-  // Medium files (10-100MB): use 32 KB
-  if (fileSize < 100 * 1024 * 1024) {
-    return 32 * 1024;
-  }
-  
-  // Large files (100MB+): use 64 KB (max safe size)
-  return 64 * 1024;
 }
 
 /**
@@ -186,21 +160,3 @@ export function sanitizeFileName(fileName: string): string {
 
   return cleaned.replace(/^\.+/, '').trim(); // Remove leading dots and trim
 }
-
-/**
- * Read file as ArrayBuffer in chunks
- */
-export async function* readFileInChunks(
-  file: File,
-  chunkSize: number = BASE_CHUNK_SIZE
-): AsyncGenerator<ArrayBuffer, void, unknown> {
-  let offset = 0
-
-  while (offset < file.size) {
-    const chunk = file.slice(offset, offset + chunkSize)
-    const buffer = await chunk.arrayBuffer()
-    yield buffer
-    offset += chunkSize
-  }
-}
-

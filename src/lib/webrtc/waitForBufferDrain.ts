@@ -1,5 +1,5 @@
 // ─── Buffer drain ───
-// Waits for an RTCDataChannel send buffer to fall below a threshold, but gives
+// Waits for an RTCDataChannel send buffer to fall to a threshold, but gives
 // up if the channel closes or the buffer stops draining. No React.
 
 export const DRAIN_STALL_MS = 10_000;
@@ -39,7 +39,7 @@ export function waitForBufferDrain(
   const stallMs = opts.stallMs ?? DRAIN_STALL_MS;
   const pollMs = opts.pollMs ?? DRAIN_POLL_MS;
 
-  if (dc.bufferedAmount < lowThreshold) return Promise.resolve();
+  if (dc.bufferedAmount <= lowThreshold) return Promise.resolve();
 
   return new Promise<void>((resolve, reject) => {
     dc.bufferedAmountLowThreshold = lowThreshold;
@@ -66,7 +66,9 @@ export function waitForBufferDrain(
       if (done) return;
       if (dc.readyState !== "open") return onClosed();
       const amount = dc.bufferedAmount;
-      if (amount < lowThreshold) return settle(resolve);
+      // "bufferedamountlow" fires once, at or below the threshold; missing the
+      // equal case would leave only the poll, which background tabs slow down.
+      if (amount <= lowThreshold) return settle(resolve);
       const now = Date.now();
       if (amount < lastAmount) {
         lastAmount = amount;
