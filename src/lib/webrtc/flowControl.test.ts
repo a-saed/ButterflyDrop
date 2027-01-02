@@ -3,10 +3,21 @@ import { FlowControl } from "@/lib/webrtc/flowControl";
 import type { DrainableChannel } from "@/lib/webrtc/waitForBufferDrain";
 
 const PIECE = 64 * 1024;
+const SMALL_PIECE = 16 * 1024;
 const channel = Object.assign(new EventTarget(), { readyState: "open" }) as unknown as DrainableChannel;
 
-/** Sends through a link of `rate` bytes/ms; returns bytes waiting in its queue, and its idle time, per second. */
-async function run(flow: FlowControl, link: { rate: number; roundTrip: number }, ms: number) {
+/**
+ * Sends through a link of `rate` bytes/ms; returns bytes waiting in its queue, and its idle time, per second.
+ * An old receiver gets small pieces and acknowledges every tenth, naming no file.
+ */
+async function run(
+  flow: FlowControl,
+  link: { rate: number; roundTrip: number },
+  ms: number,
+  receiver: "new" | "old" = "new",
+) {
+  const isOld = receiver === "old";
+  const piece = isOld ? SMALL_PIECE : PIECE;
   const seconds: { queued: number; idle: number }[] = [];
   const acks: { at: number; seq: number }[] = [];
   let freeAt = performance.now();
@@ -15,16 +26,16 @@ async function run(flow: FlowControl, link: { rate: number; roundTrip: number },
     for (let seq = 0; running; seq++) {
       await flow.waitForRoom(channel);
       const now = performance.now();
-      flow.onSent("f", seq, PIECE);
-      freeAt = Math.max(now, freeAt) + PIECE / link.rate;
-      acks.push({ at: freeAt + link.roundTrip, seq });
+      flow.onSent("f", seq, piece);
+      freeAt = Math.max(now, freeAt) + piece / link.rate;
+      if (!isOld || seq % 10 === 9) acks.push({ at: freeAt + link.roundTrip, seq });
     }
   })();
   for (let t = 0; t < ms || acks.length > 0; t++) {
     if (t === ms) running = false;
     if (t < ms && t % 1000 === 0) seconds.push({ queued: 0, idle: 0 });
     const now = performance.now();
-    while (acks[0]?.at <= now) flow.onAck("f", acks.shift()!.seq);
+    while (acks[0]?.at <= now) flow.onAck(isOld ? undefined : "f", acks.shift()!.seq);
     for (let i = 0; i < 20; i++) await Promise.resolve();
     const second = seconds.at(-1)!;
     if (running && freeAt < now) second.idle++;
@@ -51,6 +62,16 @@ describe("FlowControl", () => {
     expect(idle).toBeLessThan(0.1);
     const allowed = Math.max(3 * PIECE, link.rate * 60);
     expect(Math.max(...seconds.map((s) => s.queued))).toBeLessThan(allowed);
+  });
+
+  it.each([
+    { rate: 5_000, roundTrip: 200 },
+    { rate: 5_000, roundTrip: 300 },
+    { rate: 12_500, roundTrip: 300 },
+  ])("speeds up for an older receiver at $rate KB/s and $roundTrip ms", async (link) => {
+    const seconds = (await run(new FlowControl(), link, 25_000, "old")).slice(-5);
+    const idle = seconds.reduce((sum, s) => sum + s.idle, 0) / (seconds.length * 1000);
+    expect(idle).toBeLessThan(0.2);
   });
 
   it("adapts when the round trip grows for good", async () => {

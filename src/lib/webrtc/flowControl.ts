@@ -29,8 +29,13 @@ const WINDOW_MAX = 8 * 1024 * 1024;
  */
 const QUEUE_MS = 15;
 const QUEUE_SHARE = 0.15;
-/** Keeps the allowance for an older receiver's unreported pieces small on a slow link. */
+/**
+ * The allowance for an older receiver's unreported pieces. Above SLOW_RATE (bytes per ms) it is at least a
+ * round trip: with less, one acknowledgement per round trip would be all there ever is, and the window never
+ * grew. Below, that much would overflow the routers' queues.
+ */
 const UNREPORTED_MS = 150;
+const SLOW_RATE = 400;
 /** How long a measured rate counts. */
 const RATE_MEMORY_MS = 1_000;
 /** The round trip is measured anew this often, with the link's queue emptied first. */
@@ -171,7 +176,8 @@ export class FlowControl {
     while (now - this.rates[0].at > memory) this.rates.shift();
     const { rate } = this.rates[0];
 
-    this.unreported = this.acksEveryPiece ? 0 : Math.min(arrivedBytes, rate * UNREPORTED_MS);
+    const unreportedMs = rate < SLOW_RATE ? UNREPORTED_MS : Math.max(UNREPORTED_MS, this.roundTrip);
+    this.unreported = this.acksEveryPiece ? 0 : Math.min(arrivedBytes, rate * unreportedMs);
     if (this.probing) {
       this.window = rate * this.roundTrip * PROBE_SHARE;
     } else {
