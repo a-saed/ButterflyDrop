@@ -235,6 +235,13 @@ describe("sendFileData", () => {
     await expect(p).rejects.toBeInstanceOf(DrainStalledError);
   });
 
+  it("fails when a file yields fewer bytes than it has", async () => {
+    const ch = new FakeChannel();
+    const shrunk = { size: 10, slice: () => new Blob([new Uint8Array(9)]) } as unknown as Blob;
+    await expect(sendAll(ch, [{ id: "a", file: shrunk }])).rejects.toThrow("changed");
+    expect(ch.sent).toEqual([]);
+  });
+
   it("fails when a file cannot be read, with no unhandled rejection from reads further ahead", async () => {
     const ch = new FakeChannel();
     const unreadable = { size: 10, slice: () => ({ arrayBuffer: () => Promise.reject(new Error("gone")) }) };

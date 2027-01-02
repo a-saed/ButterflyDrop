@@ -116,6 +116,20 @@ describe("useFileTransfer", () => {
     expect(b.state()).toMatchObject({ isReceiving: false, receiveComplete: true, receiveError: null });
   });
 
+  it("sends to two peers at once", async () => {
+    const { a, b, send } = connect();
+    const [second, c] = [new End(), makeEnd()];
+    second.other = c.end;
+    c.end.other = second;
+    a.api.setupReceiver("c", "C", asChannel(second));
+    c.api.setupReceiver("a", "A", asChannel(c.end));
+    const [toB, toC] = [makeFile("b", 4 * 1024 * 1024, 1), makeFile("c", 4 * 1024 * 1024, 2)];
+    await Promise.all([send([toB.file]), a.api.sendFiles([toC.file], asChannel(second), "c", "C")]);
+    await settle();
+    expect(contents(b.state().receivedFiles[0]).equals(toB.bytes)).toBe(true);
+    expect(contents(c.state().receivedFiles[0]).equals(toC.bytes)).toBe(true);
+  });
+
   it("completes a transfer of a single empty file", async () => {
     const { b, send } = connect();
     await send([makeFile("empty", 0).file]);

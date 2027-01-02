@@ -218,8 +218,8 @@ export function useFileTransfer() {
 
   const receivedFilesBackupRef = useRef<ReceivedFile[]>([]);
 
-  /** The transfer being sent, which needs the receiver's ACKs to go on. */
-  const sendingRef = useRef<{ peerId: string; flow: FlowControl } | null>(null);
+  /** The transfer being sent to each peer, which needs that peer's ACKs to go on. */
+  const sendingRef = useRef<Map<string, FlowControl>>(new Map());
 
   const setupChannelsRef = useRef<Set<string>>(new Set());
 
@@ -347,9 +347,7 @@ export function useFileTransfer() {
           // Receiver confirms chunks received. The sender paces itself by them
           // and knows from where a failed transfer could be resumed.
           if (message.type === "chunk-ack" && message.ackedUpTo !== undefined) {
-            if (sendingRef.current?.peerId === peerId) {
-              sendingRef.current.flow.onAck(message.fileId, message.ackedUpTo);
-            }
+            sendingRef.current.get(peerId)?.onAck(message.fileId, message.ackedUpTo);
             return;
           }
 
@@ -750,7 +748,7 @@ export function useFileTransfer() {
 
       const startTime = Date.now();
       const flow = new FlowControl();
-      sendingRef.current = { peerId, flow };
+      sendingRef.current.set(peerId, flow);
 
       setState((prev) => ({
         ...prev,
@@ -882,7 +880,7 @@ export function useFileTransfer() {
         }
         throw error;
       } finally {
-        if (sendingRef.current?.flow === flow) sendingRef.current = null;
+        if (sendingRef.current.get(peerId) === flow) sendingRef.current.delete(peerId);
       }
     },
     [],

@@ -84,6 +84,7 @@ async function* readBlocks(files: OutgoingFile[], firstOffset: number) {
     const block = reading.shift();
     if (!block) return;
     const data = await block.data;
+    if (data.byteLength !== block.size) throw new Error("The file changed while it was being sent");
     bytes -= block.size;
     yield { fileIndex: block.fileIndex, offset: block.offset, data };
   }
